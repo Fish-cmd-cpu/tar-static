@@ -1,0 +1,357 @@
+/* Tar Client styles — injected after the game stylesheet.
+   All mod-owned UI uses the .tar- namespace. The original color theme is
+   untouched; on the menu we blur the panorama and replace the cards with a
+   glass button stack; Tar Settings / Options open Incari-style modals. */
+
+.tar {
+  position: fixed;
+  z-index: 99990;
+  font-family: ui-sans-serif, system-ui, 'Segoe UI', Roboto, sans-serif;
+  box-sizing: border-box;
+}
+.tar *, .tar *::before, .tar *::after { box-sizing: inherit; }
+
+/* v0.0.48: the token switcher always uses the game's LanaPixel font; the
+   Options-page Font choice (html[data-tar-font]) extends it to all mod UI. */
+.tar-alts, .tar-alts * {
+  font-family: 'LanaPixel', ui-sans-serif, system-ui, 'Segoe UI', Roboto, sans-serif;
+}
+html[data-tar-font='lana'] .tar,
+html[data-tar-font='lana'] .tar * {
+  font-family: 'LanaPixel', ui-sans-serif, system-ui, 'Segoe UI', Roboto, sans-serif !important;
+}
+.tar-rail-hint {
+  font-size: 11.5px; line-height: 1.55;
+  color: rgba(255,255,255,.55);
+  margin-top: 10px;
+  padding-right: 2px;
+}
+.tar-alt-ctr { display: flex; gap: 6px; align-items: center; flex: none; }
+.tar-alt-ctr .tar-done { width: auto; padding: 5px 14px; }
+.tar-alt-del { padding: 5px 10px !important; opacity: .75; }
+.tar-alt-del:hover { opacity: 1; }
+.tar-alt-cur { border-color: rgba(167,139,218,.45) !important; }
+.tar-cycle {
+  flex: none;
+  padding: 7px 14px;
+  border: 1px solid rgba(255,255,255,.14);
+  border-radius: 8px;
+  background: #1b1f26;
+  color: #fff; font-family: inherit; font-size: 12.5px; font-weight: 700;
+  cursor: pointer;
+}
+.tar-cycle:hover { background: rgba(255,255,255,.12); }
+
+/* ================= in-game HUD stack (top-left column) ================= */
+.tar-hud {
+  top: 8px; left: 10px;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  pointer-events: none;
+}
+.tar-hudchip {
+  font-size: 12px; font-weight: 700;
+  color: #fff; text-shadow: 1px 1px 0 rgba(0,0,0,.8);
+  background: rgba(0,0,0,.4); padding: 3px 8px; border-radius: 3px;
+}
+.tar-net { color: #bfe6ff; }
+
+/* keystrokes mini-keyboard */
+.tar-keys {
+  display: flex; flex-direction: column; gap: 3px;
+}
+.tar-keyrow { display: flex; gap: 3px; justify-content: center; }
+.tar-key {
+  width: 26px; height: 26px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 800;
+  color: rgba(255,255,255,.85);
+  background: rgba(0,0,0,.45);
+  border: 1px solid rgba(255,255,255,.3);
+  border-radius: 3px;
+  text-shadow: 0 1px 2px rgba(0,0,0,.8);
+  transition: background .08s, color .08s;
+}
+.tar-key-wide { width: 41px; }
+.tar-key.lit {
+  background: rgba(255,255,255,.85);
+  color: #1a1d22;
+  text-shadow: none;
+}
+
+/* ================= toast ================= */
+.tar-toast {
+  bottom: 70px; left: 50%; transform: translateX(-50%) translateY(8px);
+  background: rgba(15,10,24,.92); color: #fff;
+  border: 1px solid rgba(255,255,255,.25); border-radius: 4px;
+  padding: 8px 16px; font-size: 13px; font-weight: 600;
+  opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none;
+  z-index: 100010;
+}
+.tar-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ================= menu state (HOME_SCREEN only) =================
+   html[data-tar-menu="1"] is set while the mode-cards row exists.
+   Blur the panorama + hide the original cards/logo/splash. */
+html[data-tar-menu="1"][data-tar-blur="1"] #canvas {
+  filter: blur(14px) brightness(.72) saturate(1.05);
+  transform: scale(1.035);
+}
+html[data-tar-menu="1"] .jr-bVSbSW { visibility: hidden !important; }  /* cards row */
+html[data-tar-menu="1"] .jr-kgDLsB { visibility: hidden !important; }  /* original logo */
+.tar-hidden { visibility: hidden !important; }  /* JS fallback for rebuilt clients */
+html[data-tar-menu="1"][data-tar-nosplash="1"] .jr-gKfOeI { display: none !important; }
+
+/* ================= menu stack (left, vertically centered) ================= */
+.tar-menu {
+  left: 26px; top: 50%;
+  transform: translateY(-50%);
+  width: 300px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.tar-logo {
+  display: flex; align-items: center; gap: 14px;
+  margin: 0 4px 22px 4px;
+  user-select: none;
+}
+.tar-logo-ic { width: 44px; height: 44px; flex: none; filter: drop-shadow(0 3px 8px rgba(0,0,0,.5)); }
+.tar-logo-ic svg { width: 100%; height: 100%; }
+.tar-logo-txt { display: flex; flex-direction: column; }
+.tar-logo-txt b {
+  color: #fff; font-size: 26px; font-weight: 600;
+  letter-spacing: .32em; line-height: 1.15;
+  text-shadow: 0 2px 10px rgba(0,0,0,.55);
+}
+.tar-logo-txt i {
+  color: rgba(255,255,255,.75); font-style: normal;
+  font-size: 12px; font-weight: 600; letter-spacing: .30em;
+  margin-top: 3px;
+  text-shadow: 0 1px 6px rgba(0,0,0,.55);
+}
+
+/* frosted-glass buttons */
+.tar-btn {
+  display: flex; align-items: center; gap: 12px;
+  width: 100%; height: 46px; padding: 0 16px;
+  background: rgba(255,255,255,.13);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,.28);
+  border-radius: 6px;
+  color: #fff; font-size: 15px; font-weight: 600;
+  text-shadow: 0 1px 4px rgba(0,0,0,.45);
+  cursor: pointer;
+  transition: background .15s, transform .1s, border-color .15s;
+  text-align: left;
+}
+.tar-btn:hover {
+  background: rgba(255,255,255,.24);
+  border-color: rgba(255,255,255,.45);
+  transform: translateX(2px);
+}
+.tar-btn:active { transform: translateX(2px) scale(.985); }
+.tar-ic { width: 18px; height: 18px; flex: none; opacity: .95; }
+.tar-ic svg { width: 100%; height: 100%; }
+.tar-btn-dis { opacity: .42; cursor: default; filter: saturate(.4); }
+.tar-btn-dis:hover { background: rgba(255,255,255,.13); border-color: rgba(255,255,255,.28); transform: none; }
+
+/* ================= modals (module manager / options) ================= */
+.tar-modal-wrap {
+  inset: 0;
+  background: rgba(0,0,0,.55);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 100000;
+}
+.tar-modal {
+  width: 860px; max-width: calc(100vw - 40px);
+  height: 520px; max-height: calc(100vh - 60px);
+  background: #262b33;
+  border: 1px solid rgba(255,255,255,.08);
+  border-radius: 12px;
+  box-shadow: 0 24px 80px rgba(0,0,0,.6);
+  display: flex;
+  overflow: hidden;
+  color: #e8eaed;
+}
+
+/* left rail */
+.tar-rail {
+  width: 176px; flex: none;
+  background: #20242b;
+  border-right: 1px solid rgba(255,255,255,.06);
+  padding: 16px 12px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.tar-rail-logo {
+  display: flex; align-items: center; gap: 9px;
+  padding: 4px 8px 14px 8px;
+  font-size: 14px; font-weight: 800; letter-spacing: .28em;
+  color: #e8eaed;
+}
+.tar-rail-logo svg { width: 22px; height: 22px; flex: none; }
+.tar-rail-sub {
+  padding: 4px 8px 14px 8px;
+  font-size: 12px; font-weight: 700; letter-spacing: .18em;
+  color: rgba(255,255,255,.45); text-transform: uppercase;
+}
+.tar-cat {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 100%; padding: 8px 12px;
+  background: none; border: none; border-radius: 7px;
+  color: rgba(255,255,255,.75); font-family: inherit; font-size: 13.5px; font-weight: 600;
+  cursor: pointer;
+}
+.tar-cat i { font-style: normal; font-size: 12px; color: rgba(255,255,255,.4); }
+.tar-cat:hover { background: rgba(255,255,255,.06); }
+.tar-cat.active { background: rgba(255,255,255,.1); color: #fff; }
+
+.tar-done {
+  margin-top: auto;
+  width: 100%; padding: 10px;
+  background: rgba(255,255,255,.08);
+  border: 1px solid rgba(255,255,255,.14);
+  border-radius: 8px;
+  color: #fff; font-family: inherit; font-size: 14px; font-weight: 700;
+  cursor: pointer;
+}
+.tar-done:hover { background: rgba(255,255,255,.15); }
+
+/* main area: search + card grid */
+.tar-main {
+  flex: 1;
+  padding: 18px 22px;
+  display: flex; flex-direction: column;
+  min-width: 0;
+}
+.tar-search {
+  width: 340px; max-width: 100%;
+  margin-bottom: 16px; padding: 10px 14px;
+  background: #1b1f26;
+  border: 1px solid rgba(255,255,255,.1);
+  border-radius: 8px;
+  color: #e8eaed; font-family: inherit; font-size: 13.5px;
+  outline: none;
+}
+.tar-search::placeholder { color: rgba(255,255,255,.35); }
+.tar-search:focus { border-color: #35b3e6; }
+
+.tar-grid {
+  flex: 1;
+  display: grid; grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  align-content: start;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.tar-mod-card {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  background: #323842;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 14px 16px;
+  min-height: 84px;
+  transition: border-color .12s, background .12s;
+}
+.tar-mod-card:hover { background: #383f4a; }
+.tar-mod-card.tar-mod-on { border-color: #35b3e6; }
+.tar-mod-txt { min-width: 0; }
+.tar-mod-txt b { display: inline-block; font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+.tar-exp {
+  display: inline-block;
+  margin-left: 7px; padding: 1px 7px;
+  font-size: 10px; font-style: normal; font-weight: 700;
+  letter-spacing: .06em; text-transform: uppercase;
+  color: #ffcf6b; background: rgba(255,180,60,.14);
+  border: 1px solid rgba(255,180,60,.4); border-radius: 9px;
+  vertical-align: 2px;
+}
+.tar-mod-txt p {
+  margin: 0; font-size: 12.5px; line-height: 1.45;
+  color: #a9b1ba;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.tar-opt-card { min-height: 74px; }
+
+/* toggle switch */
+.tar-sw {
+  flex: none;
+  width: 38px; height: 22px;
+  margin-top: 2px;
+  border: none; border-radius: 11px;
+  background: #1b1f26;
+  position: relative;
+  cursor: pointer;
+  transition: background .15s;
+}
+.tar-sw::after {
+  content: '';
+  position: absolute;
+  top: 3px; left: 3px;
+  width: 16px; height: 16px;
+  border-radius: 50%;
+  background: #cfd4da;
+  transition: left .15s, background .15s;
+}
+.tar-sw.on { background: #35b3e6; }
+.tar-sw.on::after { left: 19px; background: #fff; }
+
+/* modal scrollbars */
+.tar-grid::-webkit-scrollbar { width: 8px; }
+.tar-grid::-webkit-scrollbar-thumb { background: rgba(255,255,255,.15); border-radius: 4px; }
+
+/* cog button on module cards that have settings (v0.0.23) */
+.tar-mod-card { position: relative; }
+.tar-cog {
+  position: absolute;
+  right: 10px; bottom: 8px;
+  width: 26px; height: 26px;
+  display: flex; align-items: center; justify-content: center;
+  padding: 0;
+  background: none;
+  border: none; border-radius: 6px;
+  color: rgba(255,255,255,.4);
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.tar-cog svg { width: 15px; height: 15px; display: block; }
+.tar-cog:hover { background: rgba(255,255,255,.08); color: #fff; }
+
+/* module settings panel (v0.0.23) */
+.tar-set-modal {
+  width: 620px; height: auto;
+  max-height: calc(100vh - 60px);
+  flex-direction: column;
+  padding: 20px 22px;
+  gap: 14px;
+}
+.tar-set-title { text-align: center; font-size: 17px; font-weight: 700; color: #fff; }
+.tar-set-desc { text-align: center; font-size: 13px; line-height: 1.45; color: rgba(255,255,255,.55); margin-top: 4px; }
+.tar-set-box {
+  border: 1px solid rgba(255,255,255,.1);
+  border-radius: 10px;
+  background: rgba(0,0,0,.15);
+  overflow: hidden;
+}
+.tar-set-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 14px;
+}
+.tar-set-row + .tar-set-row { border-top: 1px solid rgba(255,255,255,.07); }
+.tar-set-lab { flex: none; width: 130px; font-size: 13.5px; font-weight: 600; color: rgba(255,255,255,.85); }
+.tar-set-mid { flex: 1; min-width: 0; }
+.tar-set-val { text-align: center; font-size: 13px; color: #e8eaed; margin-bottom: 2px; font-variant-numeric: tabular-nums; }
+.tar-set-mid input[type=range] { width: 100%; height: 16px; margin: 0; accent-color: #35b3e6; cursor: pointer; }
+.tar-set-reset {
+  flex: none;
+  padding: 8px 16px;
+  background: rgba(255,255,255,.08);
+  border: 1px solid rgba(255,255,255,.14); border-radius: 8px;
+  color: #fff; font-family: inherit; font-size: 13px; font-weight: 600;
+  cursor: pointer;
+  transition: background .15s;
+}
+.tar-set-reset:hover { background: rgba(255,255,255,.15); }
+/* toggle rows carry no Reset — push the switch to the row's right edge */
+.tar-set-row .tar-sw { margin-left: auto; flex: none; }
+/* cycle rows too — the mode button aligns with the switches above it */
+.tar-set-row > .tar-set-reset:last-child { margin-left: auto; }
