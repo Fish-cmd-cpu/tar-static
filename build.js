@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142';
+const VERSION = '0.0.142a';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -144,6 +144,30 @@ function patchMain(js) {
       out = out.replace(lc, function(){ return lcp; });
       light = true;
       break;
+    }
+  }
+  if (!light) {
+    // v0.0.142a: rotation-proof SHAPE fallback for the followLight gate —
+    // anchors on the lighting formula itself (the only place in the bundle
+    // with `X.intensity=X.userData.strength*this.Y);}`), capturing whatever
+    // the minifier renamed this rotation. The close anchor is searched ONLY
+    // within 4000 bytes after the open (the traverse block's size), so an
+    // unrelated `this.X++;const Y=Z.value>0,` elsewhere can never pair.
+    const lightOpenRx = /([\w$]+)\.intensity=\1\.userData\.strength\*this\.([\w$]+);\}const ([\w$]+)=this\.renderer\.([\w$]+),\3=([\w$]+)\.children,/;
+    const lightCloseRx = /this\.([\w$]+)\+\+;const ([\w$]+)=([\w$]+)\.value>0,/;
+    const lom = out.match(lightOpenRx);
+    if (lom) {
+      const io = out.indexOf(lom[0]);
+      const searchFrom = io + lom[0].length;
+      const lcm = lightCloseRx.exec(out.slice(searchFrom, searchFrom + 4000));
+      if (lcm) {
+        const icRel = searchFrom + lcm.index, icEnd = icRel + lcm[0].length;
+        const openRep = lom[1] + '.intensity=' + lom[1] + '.userData.strength*this.' + lom[2] + ');}' +
+          'if((window.__tarLightGate||function(){return!0})(this.' + lom[2] + ')){const ' + lom[3] + '=this.renderer.' + lom[4] + ',' + lom[5] + '=' + lom[3] + '.children,';
+        const closeRep = 'this.' + lcm[1] + '++;}const ' + lcm[2] + '=' + lcm[3] + '.value>0,';
+        out = out.slice(0, io) + openRep + out.slice(io + lom[0].length, icRel) + closeRep + out.slice(icEnd);
+        light = true;
+      }
     }
   }
   let joinerr = false;
@@ -445,21 +469,33 @@ async function main() {
     if (ok) return;
     (SOFT ? failures : failures).push({ bundle, label, detail, hard: !SOFT });
   };
+  // v0.0.142a: COSMETIC anchors (camera wrappers, renderer hook, F3 overlay,
+  // followLight gate, frame segments) must NEVER block a deploy. The mod
+  // resolves the manager/renderer BY SHAPE itself and guards every hook, so
+  // a missed cosmetic patch degrades gracefully (perf fix self-disables) —
+  // while a missed JOIN-critical patch would strand every join. Classifying
+  // cosmetics as hard would re-introduce the exact manual re-anchoring this
+  // pipeline exists to eliminate: one minifier rotation would abort the
+  // build forever.
+  const preferIt = (ok, bundle, label, detail) => {
+    if (ok) return;
+    failures.push({ bundle, label, detail, hard: false });
+  };
   const results = [];
   for (const [ref, text] of files) {
     const name = ref.split('/').pop();
     const role = roleOf(ref, text);
     if (role === 'game') {
       const p = patchMain(text);
-      requireIt(p.cams >= 1, name, 'patchMain.cams', 'hits=' + p.cams + ' (expected 3)');
-      requireIt(p.rm, name, 'patchMain.rm', 'renderer hook');
-      requireIt(p.f3, name, 'patchMain.f3', 'debug overlay');
+      preferIt(p.cams >= 1, name, 'patchMain.cams', 'hits=' + p.cams + ' (expected 3)');
+      preferIt(p.rm, name, 'patchMain.rm', 'renderer hook');
+      preferIt(p.f3, name, 'patchMain.f3', 'debug overlay');
       requireIt(p.joinerr, name, 'patchMain.joinerr', 'join error capture');
       requireIt(p.srv, name, 'patchMain.srv', 'matchmake route-aware rewrite');
       requireIt(p.jt, name, 'patchMain.jt', 'join token self-heal hook');
       requireIt(p.netlost, name, 'patchMain.netlost', 'PE.onclose stash');
       requireIt(p.netrelay, name, 'patchMain.netrelay', 'net.socket route hook');
-      requireIt(p.light, name, 'patchMain.light', 'followLight gate');
+      preferIt(p.light, name, 'patchMain.light', 'followLight gate (cosmetic — perf fix self-disables)');
       requireIt(p.wd || !text.includes('The game was updated'), name, 'patchMain.wd', 'watchdog interval');
       patched.set(name, p.out);
       results.push({ name, role, stats: 'cams=' + p.cams + ' f3=' + p.f3 + ' rm=' + p.rm + ' joinerr=' + p.joinerr + ' srv=' + p.srv + ' jt=' + p.jt + ' netlost=' + p.netlost + ' netrelay=' + p.netrelay + ' light=' + p.light + ' segs=' + p.segs + ' wd=' + p.wd });
@@ -495,7 +531,13 @@ async function main() {
     const name = ref.split('/').pop();
     if (roleOf(ref, text) === 'boot') {
       const p = patchBoot(patched.get(name), digests);
-      if (p.boot === 0) failures.push({ bundle: name, label: 'patchBoot.table', detail: 'no {name,integrity} entries', hard: !SOFT });
+      // v0.0.142a: a missing table is only FATAL when we actually patched
+      // bundles (their digests would then be un-verifiable). No patches ->
+      // nothing to re-sign; never let that abort the deploy.
+      if (p.boot === 0 && digests.size > 0)
+        requireIt(false, name, 'patchBoot.table', 'patched bundles present but no {name,integrity} entries to re-sign');
+      else if (p.boot === 0)
+        preferIt(false, name, 'patchBoot.table', 'no {name,integrity} entries (nothing patched — OK)');
       patched.set(name, p.out);
       results.find(r => r.name === name).stats = 'boot=' + p.boot + ' entries re-signed';
     }
@@ -507,6 +549,11 @@ async function main() {
   outHtml = im2.html;
   if (!/\/client\/[0-9a-f]{12}\.js/.test(indexHtml))
     throw new Error('index.html does not reference any game bundle — aborting (challenge page?)');
+  // v0.0.142a: if we patched bundles but could not re-sign the importmap
+  // (or there is no importmap to re-sign), importmap-integrity browsers
+  // would reject the patched module graph — that is a broken build.
+  if (digests.size > 0 && im2.entries === 0)
+    requireIt(false, 'index.html', 'patchImportmap', 'patched bundles present but importmap re-sign matched 0 entries');
 
   /* ---- report ---- */
   console.log('[tar-build] patch results:');
