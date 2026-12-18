@@ -49,7 +49,7 @@
 */
 
 
-const VERSION = '0.0.142';
+const VERSION = '0.0.142a';
 
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
@@ -57,6 +57,47 @@ const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 export default {
 
 async fetch(request, env) {
+
+// v0.0.142a: defensive wrapper — ANY uncaught throw used to surface as a
+
+// bare Cloudflare 1101 error page (the deployed build threw on every
+
+// bodied request this way, which read as "The server didn't answer" in
+
+// the client). Surface the real message + path instead.
+
+try {
+
+return await handle(request, env);
+
+} catch (e) {
+
+return new Response(JSON.stringify({
+
+tarProxyError: String((e && e.stack) || e).slice(0, 600),
+
+path: new URL(request.url).pathname,
+
+method: request.method,
+
+at: new Date().toISOString(),
+
+}, null, 2), {
+
+status: 502,
+
+headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+
+});
+
+}
+
+},
+
+};
+
+
+async function handle(request, env) {
 
 const url = new URL(request.url);
 
@@ -96,7 +137,17 @@ if (url.pathname === '/__jr/status') return statusJson();
 
 // fallback point for the brief patch window after a game update.
 
-if (env && env.ASSETS) {
+// v0.0.142a: GET/HEAD ONLY. The assets binding does not accept bodied
+
+// methods (POST/PUT/DELETE), and handing it the incoming Request object
+
+// also disturbs that Request for the reuse in proxy() below — the
+
+// deployed build threw "Worker threw exception" (CF 1101) on EVERY POST
+
+// /v1/* exactly here. Assets can never match a POST anyway.
+
+if (env && env.ASSETS && (request.method === 'GET' || request.method === 'HEAD')) {
 
 try {
 
@@ -111,9 +162,7 @@ if (assetRes.status !== 404) return assetRes;
 
 return proxy(url, request);
 
-},
-
-};
+}
 
 
 /* ---- reverse proxy to the live origin (fallback + all dynamic traffic) ---- */
@@ -129,19 +178,54 @@ upstream.hostname = UPSTREAM_HOST;
 upstream.port = '';
 
 
-const isUpgrade = (request.headers.get('upgrade') || '').toLowerCase() === 'websocket';
+// v0.0.142a: build the outgoing request EXPLICITLY. The old form —
 
-const sub = new Request(upstream, request);
+// `new Request(upstream, request)` re-using the incoming Request as init —
 
-if (isUpgrade) {
+// is fine for GET/HEAD but throws for bodied methods once that Request
 
-// reverse-proxy practice: normalize Origin to the upstream host (what
+// has been through env.ASSETS.fetch (and the constructor treats bodied
 
-// direct-origin clients send) so host-hardening cannot tell the
+// init-Requests as body-bearing even with a null body). Buffering the
 
-// difference between proxied and direct sockets.
+// body into bytes is safe here: every game API body (/v1/me, matchmake,
+
+// skin upload, perf reports) is small JSON/text/binary.
+
+const method = request.method;
+
+const bodied = method !== 'GET' && method !== 'HEAD';
+
+const bodyBuf = bodied ? await request.arrayBuffer() : undefined;
+
+
+const sub = new Request(upstream.href, {
+
+method,
+
+headers: request.headers,
+
+body: bodyBuf,
+
+redirect: 'manual',
+
+});
+
+if (bodied) {
+
+// reverse-proxy practice for socket upgrades only: normalize Origin to
+
+// the upstream host (what direct-origin clients send) so host-hardening
+
+// cannot tell the difference between proxied and direct sockets. (HTTP
+
+// upgrades are GET — kept for completeness under any routing mode.)
+
+if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
 
 try { sub.headers.set('origin', 'https://' + UPSTREAM_HOST); } catch (e) {}
+
+}
 
 }
 
