@@ -1,9 +1,31 @@
 {
+  // Tar Client v0.0.142 — Static Assets pipeline ($0 forever).
+  //
+  // The worker NAME must stay "jazzrealm" to keep the existing
+  // https://jazzrealm.imsotuffbro.workers.dev URL.
   "name": "jazzrealm",
   "main": "src/worker.js",
-  "compatibility_date": "2026-12-17",
+  "compatibility_date": "2026-12-15",
+  "workers_dev": true,
+
+  // Static Assets: ./public is filled by build.js (patched client + mod +
+  // mirrored runtime assets). Matching paths are served by Cloudflare
+  // directly from the edge — 0 Worker invocations, 0 CPU, no request cap.
+  // "not_found_handling": "none" sends every miss to src/worker.js, which
+  // falls back to the live origin (the 1-10 minute patch window after a
+  // game update).
   "assets": {
     "directory": "./public",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    "not_found_handling": "none"
+  },
+
+  // Optional: uncomment ONLY if you ever want every request to hit the
+  // worker first (consumes the free-tier request quota; src/worker.js
+  // already handles both routing modes, so flipping this is always safe).
+  // "run_worker_first": false,
+
+  "observability": {
+    "enabled": true
   }
 }
