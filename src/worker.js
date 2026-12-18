@@ -1,6 +1,6 @@
 /**
 
-* Tar Client v0.0.142 — Cloudflare Worker (Static Assets pipeline).
+* Tar Client v0.0.142b — Cloudflare Worker (Static Assets pipeline).
 
 *
 
@@ -49,7 +49,7 @@
 */
 
 
-const VERSION = '0.0.142a';
+const VERSION = '0.0.142b';
 
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
@@ -122,9 +122,17 @@ return Response.redirect(url.origin + '/client' + url.pathname, 302);
 if (url.pathname.startsWith('/play/')) return relayRoom(url, request);
 
 
-// diagnostics: what THIS deployment sees from the origin right now.
+// diagnostics: what THIS deployment sees from the origin right now, plus
 
-if (url.pathname === '/__jr/status') return statusJson();
+// what THIS deployment actually SERVES (v0.0.142b deployed-asset report —
+
+// a truncated src/mod.js shipped as 0.0.142a and the whole Tar Client
+
+// died with SyntaxError before mounting anything; one status visit now
+
+// answers "is the mod actually live?").
+
+if (url.pathname === '/__jr/status') return statusJson(env);
 
 
 // v0.0.142: assets-first with seamless fallback. Under the default
@@ -400,9 +408,57 @@ return new Response(null, { status: 101, webSocket: server });
 
 /* ---- diagnostics (the old /__jr/status, adapted to the split pipeline) ---- */
 
-async function statusJson() {
+async function statusJson(env) {
 
 const out = { version: VERSION, mode: 'static-assets+fallback', at: new Date().toISOString() };
+
+// v0.0.142b: read the DEPLOYED assets back through the binding and report
+
+// exactly what a browser receives for / and /__jr/mod.js. If the repo's
+
+// src/mod.js is truncated/corrupt again, `deployed.modEndsClean` goes
+
+// false and `modBytes` drops (~135 KB is healthy) — visible instantly.
+
+try {
+
+if (env && env.ASSETS) {
+
+const modRes = await env.ASSETS.fetch(new Request('https://assets/__jr/mod.js'));
+
+const modText = await modRes.text();
+
+const idxRes = await env.ASSETS.fetch(new Request('https://assets/'));
+
+const idxText = await idxRes.text();
+
+out.deployed = {
+
+indexStatus: idxRes.status,
+
+indexHasModTag: idxText.indexOf('/__jr/mod.js') !== -1,
+
+modStatus: modRes.status,
+
+modBytes: modText.length,
+
+modHealthy: modText.length > 100000 &&
+
+modText.indexOf('window.__TAR_MOD') !== -1 &&
+
+/\}\s*\)\s*\(\s*\)\s*;?\s*$/.test(modText),
+
+modTail: modText.trimEnd().slice(-60),
+
+};
+
+}
+
+} catch (e) {
+
+out.deployedError = String((e && e.message) || e);
+
+}
 
 try {
 
