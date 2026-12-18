@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142.
+/* Tar Client build pipeline — v0.0.142b.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142a';
+const VERSION = '0.0.142b';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -177,11 +177,22 @@ function patchMain(js) {
   let srv = false;
   { const m = out.match(SRV_RX);
     if (m) { srv = true;
-      // route-aware join (v0.0.137): both legs read window.__tarDirectJoin at
-      // JOIN TIME — relay (flag false) rides the deployment proxy (CF egress,
-      // registration + room socket one vantage); direct (default) goes to the
-      // origin from the browser's real IP. No-mod fallback: direct.
-      out = out.replace(SRV_RX, function(){ return 'window.__tarMatchmade=(window.__tarMatchmade||[]).concat(Date.now());await fetch((window.__tarDirectJoin===!1?"":"https://jazzrealm.duckdns.org")+"/v1/matchmake/",{method:"POST",mode:"no-cors",credentials:"include",headers:{"content-type":"text/plain"},body:JSON.stringify({mode:' + m[3] + '.gameMode,room:' + m[4] + '.roomId,version:' + m[5] + '.' + m[6] + '.toString()})});' + m[8] + '.emit(' + m[9] + ',(window.__tarDirectJoin===!1?location.hostname:"jazzrealm.duckdns.org"),443,!0,' + m[10] + '.gameMode,"jazzrealm");'; }); } }
+      // route-aware join (v0.0.137, default flipped in v0.0.142b): both legs
+      // read window.__tarDirectJoin at JOIN TIME. Relay rides the deployment
+      // proxy (same-origin matchmake + page-host room socket: first-party
+      // cookies, CSP-legal); direct goes to the origin from the browser's
+      // real IP. v0.0.142b: DIRECT IS NO LONGER THE DEFAULT — build 428
+      // ships a CSP meta whose connect-src ('self' data: blob: ws: wss:) has
+      // NO cross-origin https: entry, so with the mod absent/undefined the
+      // old direct fallback threw TypeError "Failed to fetch" at the
+      // matchmake leg and Quick Play modes (survival/peaceful) died silently
+      // before dialing any server (verified live in a headless browser:
+      // CSP-refused fetch, zero network entries; with __tarDirectJoin=false
+      // the same click POSTs /v1/matchmake/ 200 same-origin and dials the
+      // page-host room socket). Relay is now the default for EVERY state
+      // except an EXPLICIT window.__tarDirectJoin===true opt-in (the mod's
+      // Direct route).
+      out = out.replace(SRV_RX, function(){ return 'window.__tarMatchmade=(window.__tarMatchmade||[]).concat(Date.now());await fetch((window.__tarDirectJoin===!0?"https://jazzrealm.duckdns.org":"")+"/v1/matchmake/",{method:"POST",mode:"no-cors",credentials:"include",headers:{"content-type":"text/plain"},body:JSON.stringify({mode:' + m[3] + '.gameMode,room:' + m[4] + '.roomId,version:' + m[5] + '.' + m[6] + '.toString()})});' + m[8] + '.emit(' + m[9] + ',(window.__tarDirectJoin===!0?"jazzrealm.duckdns.org":location.hostname),443,!0,' + m[10] + '.gameMode,"jazzrealm");'; }); } }
   let jt = false;
   { const m = out.match(JOIN_TOKEN_RX);
     if (m) { jt = true;
@@ -193,10 +204,11 @@ function patchMain(js) {
   let netrelay = false;
   { const m = out.match(NETRELAY_RX);
     if (m) { netrelay = true;
-      // route-aware (v0.0.137): relay mode swaps a non-page-host room socket
-      // to this deployment's host; direct mode leaves the vanilla
-      // response-named host alone (which IS the origin).
-      out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin===!1){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!==location.hostname){U.protocol="wss:";U.port="";U.hostname=location.hostname;u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
+      // route-aware (v0.0.137, default flipped in v0.0.142b): relay mode
+      // (EVERY state except an explicit __tarDirectJoin===true) swaps a
+      // non-page-host room socket to this deployment's host; explicit direct
+      // leaves the vanilla response-named host alone (which IS the origin).
+      out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin!==!0){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!==location.hostname){U.protocol="wss:";U.port="";U.hostname=location.hostname;u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
   // update watchdog: poll hourly instead of every 30s (anchored on the
   // stable banner text with a windowed regex — rotation-proof).
   let wd = false;
@@ -229,13 +241,21 @@ function patchWd(js) {
     }
   }
   // rtc datachannel decompression OFF the main thread (60fps survival).
+  // v0.0.142b: HANG-PROOF. A dzworker script that loads but errors, or any
+  // single message the worker never answers, used to leave the dzc()
+  // promise pending FOREVER — survival's world data never decompressed and
+  // the join sat there silently with no error at all. The chain now
+  // self-heals: a worker error event, a postMessage throw, or a 4s
+  // per-message timeout permanently flips this.dzdead and the chain falls
+  // back to the EXACT vanilla inline DecompressionStream (this.dzci).
+  // Survival can degrade to vanilla performance — it can never strand.
   let dz = false;
   {
     let dcr = false, dtr = false, der = false, ddr = false;
     const cfr = /constructor\(([\w$]+)\)\{this\.dc=this\.pc\.createDataChannel\(new URL\(\1\)\.pathname,\{protocol:navigator\.userAgent\.slice\(0,300\)\}\),this\.dc\.binaryType="arraybuffer",(?!try\{this\.dzq)/;
     { const m = out.match(cfr);
       if (m) { dcr = true;
-        out = out.replace(cfr, function(){ return 'constructor(' + m[1] + '){try{this.dzq=[],this.dzw=new Worker("/__jr/dzworker.js"),this.dzw.onmessage=z=>{const f=this.dzq.shift();f&&f(z.data);};}catch(e){this.dzw=null;}this.dzc=z=>this.dzw?new Promise(f=>{this.dzq.push(f),this.dzw.postMessage(z,[z.buffer]);}):new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();this.dc=this.pc.createDataChannel(new URL(' + m[1] + ').pathname,{protocol:navigator.userAgent.slice(0,300)}),this.dc.binaryType="arraybuffer",'; }); } }
+        out = out.replace(cfr, function(){ return 'constructor(' + m[1] + '){try{this.dzq=[],this.dzw=new Worker("/__jr/dzworker.js"),this.dzw.onerror=()=>{try{this.dzdead=1,this.dzw=null}catch(e){}},this.dzw.onmessage=z=>{const f=this.dzq.shift();f&&f(z.data);};}catch(e){this.dzw=null;}this.dzci=z=>new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();this.dzc=z=>{if(this.dzdead||!this.dzw)return this.dzci(z);const p=new Promise(f=>{try{const c=z.slice(0);this.dzq.push(f),this.dzw.postMessage(c,[c.buffer])}catch(e){f(null)}}),t=new Promise(f=>setTimeout(()=>f(null),4000));return Promise.race([p,t]).then(r=>r?r:(this.dzdead=1,this.dzw&&this.dzw.terminate&&this.dzw.terminate(),this.dzw=null,this.dzci(z)))};this.dc=this.pc.createDataChannel(new URL(' + m[1] + ').pathname,{protocol:navigator.userAgent.slice(0,300)}),this.dc.binaryType="arraybuffer",'; }); } }
     const tfr = /const ([\w$]+)=([\w$]+)\?\.\[0\]===([\w$]+)\?new Response\(new Blob\(\[\2\.subarray\(1\)\]\)\.stream\(\)\.pipeThrough\(new DecompressionStream\("deflate-raw"\)\)\)\.arrayBuffer\(\):([\w$]+);(?!try\{const S=self\.__tarDc)/;
     { const m = out.match(tfr);
       if (m) { dtr = true;
@@ -580,6 +600,36 @@ async function main() {
   }
   console.log('[tar-build] syntax check: all patched bundles parse (node --check)');
 
+  /* ---- v0.0.142b: THE MOD MUST PARSE — a broken mod.js deploys a DEAD Tar
+     Client with zero error signals: the browser throws SyntaxError on the
+     deferred <script> and every toast/HUD/menu/button silently never
+     mounts (this exact failure shipped as 0.0.142a when a truncated
+     src/mod.js was committed — the live /__jr/mod.js ended mid-IIFE with
+     'Unexpected end of input'). The build refuses to deploy a mod that
+     cannot run; same guard for the stylesheet and the dz decompressor. */
+  const modText = fs.readFileSync(path.join(__dirname, 'src/mod.js'), 'utf8');
+  if (modText.length < 20000)
+    throw new Error('src/mod.js is suspiciously small (' + modText.length + 'B) — truncated? Restore the full Tar Client mod (~135 KB).');
+  if (modText.indexOf('window.__TAR_MOD') === -1)
+    throw new Error('src/mod.js is not the Tar Client mod (missing the window.__TAR_MOD boot guard)');
+  if (!/\}\s*\)\s*\(\s*\)\s*;?\s*$/.test(modText))
+    throw new Error('src/mod.js does not end with its closing IIFE })(); — truncated file (a broken mod deploys a DEAD Tar Client)');
+  const modTmp = path.join(require('os').tmpdir(), 'tar-syntax-mod.js');
+  fs.writeFileSync(modTmp, modText);
+  try { execFileSync(process.execPath, ['--check', modTmp], { stdio: 'pipe' }); }
+  catch (e) { throw new Error('src/mod.js FAILED node --check — a broken mod deploys a DEAD Tar Client (no HUD, no toasts, no buttons). Restore the full mod: ' + e.stderr); }
+  finally { fs.unlinkSync(modTmp); }
+  const cssText = fs.readFileSync(path.join(__dirname, 'src/mod.css'), 'utf8');
+  if (cssText.length < 200)
+    throw new Error('src/mod.css is truncated (' + cssText.length + 'B)');
+  const DZ_SRC = 'self.onmessage=async q=>{const r=await new Response(new Blob([q.data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();postMessage(r,[r]);};';
+  const dzTmp = path.join(require('os').tmpdir(), 'tar-syntax-dz.js');
+  fs.writeFileSync(dzTmp, DZ_SRC);
+  try { execFileSync(process.execPath, ['--check', dzTmp], { stdio: 'pipe' }); }
+  catch (e) { throw new Error('dz decompressor source failed node --check: ' + e.stderr); }
+  finally { fs.unlinkSync(dzTmp); }
+  console.log('[tar-build] mod sanity: src/mod.js ' + modText.length + 'B parses, src/mod.css ' + cssText.length + 'B ok, dz worker parses');
+
   /* ---- write ./public (wipe first, upstream paths preserved) ---- */
   fs.rmSync(OUT, { recursive: true, force: true });
   fs.mkdirSync(path.join(OUT, 'client'), { recursive: true });
@@ -591,7 +641,7 @@ async function main() {
   fs.writeFileSync(path.join(OUT, '__jr/mod.js'), fs.readFileSync(path.join(__dirname, 'src/mod.js')));
   fs.writeFileSync(path.join(OUT, '__jr/mod.css'), fs.readFileSync(path.join(__dirname, 'src/mod.css')));
   // decompressor worker for the rtc datachannel path (v0.1.0)
-  fs.writeFileSync(path.join(OUT, '__jr/dzworker.js'), 'self.onmessage=async q=>{const r=await new Response(new Blob([q.data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();postMessage(r,[r]);};');
+  fs.writeFileSync(path.join(OUT, '__jr/dzworker.js'), DZ_SRC);
 
   /* ---- mirror the game's runtime assets (discovered from the bundles) ----
      Literal /client/assets/* references are content-static (models, sounds,
