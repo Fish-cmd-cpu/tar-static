@@ -1,101 +1,195 @@
 # Tar Client v0.0.142 — build + deploy pipeline ($0 forever on a public repo).
+
 #
+
 # Triggers:
+
 # - push to main (manual edits: re-anchors, mod updates) — always builds + deploys
+
 # - schedule */10 (server rotations / restarts) — builds + deploys ONLY when the
-#   bundle set changed (smart skip)
+
+# bundle set changed (smart skip)
+
 # - workflow_dispatch (1-click manual run) — always builds + deploys
+
 #
+
 # concurrency queues rapid back-to-back rotations cleanly (cancel-in-progress:
+
 # false so a queued run always finishes the latest state — nothing collides).
+
 #
+
 # The last-bundle.txt commit carries [skip ci] so it never re-triggers this
+
 # workflow (that also resets the repo's 60-day inactivity timer on its own).
+
 
 name: tar-deploy
 
+
 on:
-  push:
-    branches: [main]
-  schedule:
-    - cron: '*/10 * * * *'
-  workflow_dispatch: {}
+
+push:
+
+branches: [main]
+
+schedule:
+
+- cron: '*/10 * * * *'
+
+workflow_dispatch: {}
+
 
 permissions:
-  contents: write
+
+contents: write
+
 
 concurrency:
-  group: tar-deploy
-  cancel-in-progress: false
+
+group: tar-deploy
+
+cancel-in-progress: false
+
 
 jobs:
-  build-deploy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
 
-      - name: Setup Node 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
+build-deploy:
 
-      # Smart skip — SCHEDULED runs only: exit 0 = bundle set unchanged
-      # (skip everything), exit 10 = changed (proceed). Push and manual runs
-      # skip this step entirely (outputs.changed stays empty) and always
-      # build + deploy.
-      - name: Detect change (scheduled runs only)
-        id: detect
-        if: github.event_name == 'schedule'
-        run: |
-          set +e
-          node build.js --check
-          code=$?
-          set -e
-          if [ "$code" -eq 0 ]; then
-            echo "changed=no" >> "$GITHUB_OUTPUT"
-          elif [ "$code" -eq 10 ]; then
-            echo "changed=yes" >> "$GITHUB_OUTPUT"
-          else
-            # --check itself failed (network error etc.) — fail loudly
-            exit "$code"
-          fi
+runs-on: ubuntu-latest
 
-      # Full build: wipes ./public, downloads the live client, applies every
-      # Tar Client patch at build time, fail-fast on any anchor miss
-      # (exit 2 = anchors missed -> NOTHING deploys; last good deploy stays).
-      - name: Build (download + patch)
-        if: steps.detect.outputs.changed != 'no'
-        run: node build.js
+timeout-minutes: 15
 
-      # Track the new bundle set; [skip ci] prevents a push-trigger loop.
-      - name: Commit last-bundle.txt
-        if: steps.detect.outputs.changed != 'no'
-        run: |
-          git config user.name "tar-bot"
-          git config user.email "actions@users.noreply.github.com"
-          git add last-bundle.txt
-          if git diff --cached --quiet; then
-            echo "last-bundle.txt unchanged — nothing to commit"
-          else
-            git commit -m "chore: track bundle set [skip ci]"
-            git push
-          fi
+steps:
 
-      # Deploy the patched ./public + src/worker.js to Cloudflare.
-      - name: Deploy to Cloudflare Workers
-        if: steps.detect.outputs.changed != 'no'
-        uses: cloudflare/wrangler-action@v3
-        with:
-          wranglerVersion: '4'
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy
+- name: Checkout
 
-      # Failure marker: if the anchor fail-fast fired, the workflow goes red
-      # here with the full anchor report in the Build step's logs.
-      - name: Summary
-        if: always()
-        run: |
-          echo "event=${{ github.event_name }} changed=${{ steps.detect.outputs.changed || 'n/a (push/manual)' }} status=${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+uses: actions/checkout@v4
+
+
+- name: Setup Node 20
+
+uses: actions/setup-node@v4
+
+with:
+
+node-version: '20'
+
+
+# Smart skip — SCHEDULED runs only: exit 0 = bundle set unchanged
+
+# (skip everything), exit 10 = changed (proceed). Push and manual runs
+
+# skip this step entirely (outputs.changed stays empty) and always
+
+# build + deploy.
+
+- name: Detect change (scheduled runs only)
+
+id: detect
+
+if: github.event_name == 'schedule'
+
+run: |
+
+set +e
+
+node build.js --check
+
+code=$?
+
+set -e
+
+if [ "$code" -eq 0 ]; then
+
+echo "changed=no" >> "$GITHUB_OUTPUT"
+
+elif [ "$code" -eq 10 ]; then
+
+echo "changed=yes" >> "$GITHUB_OUTPUT"
+
+else
+
+# --check itself failed (network error etc.) — fail loudly
+
+exit "$code"
+
+fi
+
+
+# Full build: wipes ./public, downloads the live client, applies every
+
+# Tar Client patch at build time, fail-fast on any anchor miss
+
+# (exit 2 = anchors missed -> NOTHING deploys; last good deploy stays).
+
+- name: Build (download + patch)
+
+if: steps.detect.outputs.changed != 'no'
+
+run: node build.js
+
+
+# Track the new bundle set; [skip ci] prevents a push-trigger loop.
+
+- name: Commit last-bundle.txt
+
+if: steps.detect.outputs.changed != 'no'
+
+run: |
+
+git config user.name "tar-bot"
+
+git config user.email "actions@users.noreply.github.com"
+
+git add last-bundle.txt
+
+if git diff --cached --quiet; then
+
+echo "last-bundle.txt unchanged — nothing to commit"
+
+else
+
+git commit -m "chore: track bundle set [skip ci]"
+
+git push
+
+fi
+
+
+# Deploy the patched ./public + src/worker.js to Cloudflare.
+
+# wranglerVersion '4' pinned: v4 parses wrangler.jsonc (JSONC config +
+
+# the assets binding) correctly; keep it on every edit of this file.
+
+- name: Deploy to Cloudflare Workers
+
+if: steps.detect.outputs.changed != 'no'
+
+uses: cloudflare/wrangler-action@v3
+
+with:
+
+apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
+accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+wranglerVersion: '4'
+
+command: deploy
+
+
+# Failure marker: if the anchor fail-fast fired, the workflow goes red
+
+# here with the full anchor report in the Build step's logs.
+
+- name: Summary
+
+if: always()
+
+run: |
+
+echo "event=${{ github.event_name }} changed=${{ steps.detect.outputs.changed || 'n/a (push/manual)' }} status=${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
