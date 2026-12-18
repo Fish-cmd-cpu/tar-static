@@ -1,0 +1,599 @@
+#!/usr/bin/env node
+/* Tar Client build pipeline — v0.0.142.
+ *
+ * Downloads the live game client from https://jazzrealm.duckdns.org, applies
+ * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
+ * the v0.0.141 worker applied at serve time, ported verbatim), and writes the
+ * patched files into ./public with upstream paths preserved. The Cloudflare
+ * Worker then serves them from the Static Assets binding — 0 Worker CPU for
+ * all patched content.
+ *
+ * Patch routing is marker-based, exactly like the deployed worker:
+ *   a bundle carrying 'Failed to join server'  -> patchMain      (game logic)
+ *   a bundle carrying '[boot]' + 'sha384-'     -> patchBoot      (digest table)
+ *   a bundle carrying 'The game was updated'   -> patchWd        (engine)
+ *   a bundle shaped like the net worker        -> patchNetWorker (beacons)
+ *   everything else                            -> served verbatim
+ *
+ * Fail-fast: every REQUIRED anchor is checked; a single miss aborts the build
+ * with a report naming the bundle + anchor, so a broken build never deploys.
+ * Set TAR_SOFT=1 to downgrade the report to warnings (escape hatch while
+ * re-anchoring after a rotation; the game still boots unpatched via the
+ * worker's live-origin fallback).
+ *
+ * Usage:
+ *   node build.js            full build into ./public
+ *   node build.js --check    exit 0 = bundle set unchanged (safe skip),
+ *                            exit 10 = changed (run a full build)
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const VERSION = '0.0.142';
+const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
+const UPSTREAM = 'https://' + UPSTREAM_HOST;
+const UA = 'TarClient-Build/' + VERSION;
+const OUT = path.resolve(__dirname, 'public');
+const LAST_FILE = path.resolve(__dirname, 'last-bundle.txt');
+const SOFT = process.env.TAR_SOFT === '1';
+const CHECK_ONLY = process.argv.includes('--check');
+
+/* ================= upstream fetch with retry ================= */
+async function fetchRaw(url, tries = 4) {
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(url, { headers: { 'user-agent': UA, accept: '*/*' }, redirect: 'follow' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return Buffer.from(await r.arrayBuffer());
+    } catch (e) {
+      lastErr = e;
+      await new Promise(res => setTimeout(res, 800 * (i + 1)));
+    }
+  }
+  throw new Error('fetch failed after ' + tries + ' tries: ' + url + ' (' + (lastErr && lastErr.message || lastErr) + ')');
+}
+
+/* ================= digests (must match the browser's WebCrypto) ================= */
+const sha384b64 = t => crypto.createHash('sha384').update(t, 'utf8').digest('base64');
+const sha256b64 = t => crypto.createHash('sha256').update(t, 'utf8').digest('base64');
+
+/* ================= patch pipeline (ported verbatim from v0.0.141) =================
+ * The comments below are condensed; the anchors and replacements are
+ * byte-identical to the worker's serve-time pipeline. */
+
+// -- patchMain: game-logic bundle --
+// [\w$]+ — minified class/property names can start with $ (camera was $J in
+// gen 117; the renderer class will be eventually too)
+const CAM_RE = /new ([\w$]+)\((?=[^(),]+,window\.innerWidth\/window\.innerHeight,[\d.]+,1e3\))/g;
+const RM_RE = /new ([\w$]+)\(\{canvas:this\.[\w$]+,antialias:!1,powerPreference:"high-performance"\}\)/;
+const FB_HOOK = ',window.__tarRm=this';
+// join-failure capture — shape regex, captured identifiers substituted below.
+const JOINERR_RX = /catch\(([\w$]+)\)\{console\.error\(\1\);let ([\w$]+)="Failed to join server",([\w$]+)="Please try again";(?!window\.__tarJoinErr)/;
+// F3 debug overlay: two generations listed; the FIRST anchor present wins.
+const F3_PAIRS = [
+  [/chunks:String\(this\.chunksLoaded\)(?!\+" \| Tar meshed)/,
+   'chunks:String(this.chunksLoaded)+" | Tar meshed: "+(window.__tarMeshCount||0)+" dropped: "+(window.__tarFarMap?window.__tarFarMap.size:0)'],
+  ['Total Chunks Loaded: `+this.chunksLoaded',
+   'Total Chunks Loaded: `+this.chunksLoaded+" | Tar meshed: "+(window.__tarMeshCount||0)+" dropped: "+(window.__tarFarMap?window.__tarFarMap.size:0)'],
+];
+// Frame-segment instrumentation (v0.0.14 era). Kept data-driven: all finds
+// target code retired by the gen-22 restructure — segs=0 is EXPECTED and
+// fail-open on modern builds (never a failure).
+const SEG_PAIRS = [["for(let U=0,Q=Object.values(this.QD);U<Q.length;U++)Q[U].onFrame(d,l);}", "window.__tarSeg('entities.frame',()=>{for(let U=0,Q=Object.values(this.QD);U<Q.length;U++){var TarE=Q[U];if(!window.__tarEntGate||window.__tarEntGate(TarE))TarE.onFrame(d,l);}})}"], ["this.renderer.onFrame(s,this.tickBacklog),this.worldScene.onFrame(s,this.tickBacklog),this.debugStats.tickDelta=this.tickLength,this.debugStats.onTick();", "window.__tarSeg('renderer.frame',()=>this.renderer.onFrame(s,this.tickBacklog)),window.__tarSeg('worldScene.frame',()=>this.worldScene.onFrame(s,this.tickBacklog)),this.debugStats.tickDelta=this.tickLength,this.debugStats.onTick();"], ["this.zf.render(this.dV,this.O4),s.end();const n=this.zf.info.render.calls;this.zf.clearDepth(),s.begin(\"hand\"),this.zf.render(this.hf,this.nP),s.end();const t=this.zf.info.render.calls;if(this.zf.clearDepth(),s.begin(\"overlay\"),this.zf.render(this.Mt,this.QZ)", "window.__tarRenderCam=this.O4,window.__tarSeg('render.world',()=>this.zf.render(this.dV,this.O4)),s.end();const n=this.zf.info.render.calls;this.zf.clearDepth(),s.begin(\"hand\"),window.__tarSeg('render.fx',()=>this.zf.render(this.hf,this.nP)),s.end();const t=this.zf.info.render.calls;if(this.zf.clearDepth(),s.begin(\"overlay\"),window.__tarSeg('render.ui',()=>this.zf.render(this.Mt,this.QZ))"], ["FFow.tickBacklog-=FFow.tickLength,FFow.XQs(a_nV.A.XwH);FFow.XeB.onFrame(uBzb,FFow.tickBacklog),FFow.XtX.onFrame(uBzb,FFow.tickBacklog),FFow.XZS.Xpn=FFow.tickLength,FFow.XZS.XQs()", "FFow.tickBacklog-=FFow.tickLength,window.__tarSeg('tick',function(){FFow.XQs(a_nV.A.XwH)});window.__tarSeg('XeB',function(){FFow.XeB.onFrame(uBzb,FFow.tickBacklog)}),window.__tarSeg('XtX',function(){FFow.XtX.onFrame(uBzb,FFow.tickBacklog)}),FFow.XZS.Xpn=FFow.tickLength,FFow.XZS.XQs()"], ["this.XNj(fAER,FFow),this.playerControl.onFrame(fAER,FFow),this.XNX.onFrame(fAER,FFow),this.XNL.onFrame(fAER,FFow),this.XNJ.onFrame(fAER,FFow),this.XNy(fAER),this.XNs(fAER),this.XNv(fAER),this.XND(fAER),(uBzb=this.XNk)==null||uBzb.update(fAER),(vZgh=this.fpArmMixer)==null||vZgh.update(fAER),(kEle=this.XNe)==null||kEle.update(fAER),h_yk(1000008).frame(fAER),this.XNI(fAER)", "window.__tarSeg('XNj',()=>this.XNj(fAER,FFow)),window.__tarSeg('playerControl',()=>this.playerControl.onFrame(fAER,FFow)),window.__tarSeg('XNX',()=>this.XNX.onFrame(fAER,FFow)),window.__tarSeg('XNL',()=>this.XNL.onFrame(fAER,FFow)),window.__tarSeg('XNJ',()=>this.XNJ.onFrame(fAER,FFow)),window.__tarSeg('XNy',()=>this.XNy(fAER)),window.__tarSeg('XNs',()=>this.XNs(fAER)),window.__tarSeg('XNv',()=>this.XNv(fAER)),window.__tarSeg('XND',()=>this.XND(fAER)),window.__tarSeg('mixer1',()=>{var c=this.XNk;c==null||c.update(fAER)}),window.__tarSeg('fpArm',()=>{var v=this.fpArmMixer;v==null||v.update(fAER)}),window.__tarSeg('mixer2',()=>{var y=this.XNe;y==null||y.update(fAER)}),window.__tarSeg('hud',()=>h_yk(1000008).frame(fAER)),window.__tarSeg('XNI',()=>this.XNI(fAER))"], ["this.Xtb.info.reset(),this.Xtb.clear(),this.Xtb.render(this.Xbv,this.XbO),this.Xtb.clearDepth(),this.Xtb.render(this.Xpa,this.XpC),this.Xtb.clearDepth(),this.Xtb.render(this.Xpf,this.XpT)", "this.Xtb.info.reset(),this.Xtb.clear(),window.__tarSeg('render.world',()=>{window.__tarRenderCam=this.XbO;this.Xtb.render(this.Xbv,this.XbO)}),this.Xtb.clearDepth(),window.__tarSeg('render.overlay',()=>this.Xtb.render(this.Xpa,this.XpC)),this.Xtb.clearDepth(),window.__tarSeg('render.third',()=>this.Xtb.render(this.Xpf,this.XpT))"], ["for(var mIkE=(vZgh=this.snapshots[1]).snapshotTime-kEle,ACXP=vZgh.snapshotTime-uBzb.snapshotTime,elut=vZgh.snapshotTime<=kEle?0:mIkE/ACXP,pstL=0,YSQP=Object.values(this.entityById);pstL<YSQP.length;pstL++){var V$Ga=YSQP[pstL],LejN=uBzb.XtW.get(V$Ga.faceBlock),sThL=vZgh.XtW.get(V$Ga.faceBlock);V$Ga.XEh(LejN,sThL,elut);}", "window.__tarSeg('entities.interp',()=>{for(var mIkE=(vZgh=this.snapshots[1]).snapshotTime-kEle,ACXP=vZgh.snapshotTime-uBzb.snapshotTime,elut=vZgh.snapshotTime<=kEle?0:mIkE/ACXP,pstL=0,YSQP=Object.values(this.entityById);pstL<YSQP.length;pstL++){var V$Ga=YSQP[pstL],LejN=uBzb.XtW.get(V$Ga.faceBlock),sThL=vZgh.XtW.get(V$Ga.faceBlock);V$Ga.XEh(LejN,sThL,elut);}});"], ["for(var bSvf=0,DeEP=Object.values(this.entityById);bSvf<DeEP.length;bSvf++)DeEP[bSvf].onFrame(fAER,FFow);", "window.__tarSeg('entities.frame',()=>{for(let l=0,M=Object.values(this.SP);l<M.length;l++){var TarE=M[l];if(!window.__tarEntGate||window.__tarEntGate(TarE))TarE.onFrame(C,L);}})}"], ["mIkE.Xdo.onFrame(ACXP,elut);var pstL=elut/a_nV.A.XwH", "window.__tarSeg('player.ctrl',()=>mIkE.Xdo.onFrame(ACXP,elut));var pstL=elut/a_nV.A.XwH"], ["mIkE.ownModel.moveTo(sThL),YSQP=h_yk(1000004).sleepEye(YSQP,sThL,mIkE.ownModel),mIkE.ownModel.turnTo(mIkE.XzL()),mIkE.ownModel.onFrame(ACXP,elut)", "mIkE.ownModel.moveTo(sThL),YSQP=h_yk(1000004).sleepEye(YSQP,sThL,mIkE.ownModel),mIkE.ownModel.turnTo(mIkE.XzL()),window.__tarSeg('ownModel',()=>mIkE.ownModel.onFrame(ACXP,elut))"], ["kEle.XPp.onFrame(mIkE,ACXP),kEle._gameView.onFrame(mIkE,ACXP),kEle.XiO.onFrame(mIkE,ACXP),kEle.XNr.onFrame(mIkE,ACXP),h_yk(1000012).frame(kEle.XeB),kEle.followLight();", "window.__tarSeg('world.chunks',function(){kEle.XPp.onFrame(mIkE,ACXP)}),window.__tarSeg('world.gameView',function(){kEle._gameView.onFrame(mIkE,ACXP)}),window.__tarSeg('world.entities',function(){kEle.XiO.onFrame(mIkE,ACXP)}),window.__tarSeg('world.dmgSprites',function(){kEle.XNr.onFrame(mIkE,ACXP)}),window.__tarSeg('world.clock',function(){h_yk(1000012).frame(kEle.XeB)}),window.__tarSeg('followLight',function(){kEle.followLight()});"], ["YSQP.intensity=YSQP.userData.strength*kEle.lightNow);}for(var V$Ga=kEle.XeB.XtP,LejN=V$Ga.children,", "YSQP.intensity=YSQP.userData.strength*kEle.lightNow)}if((window.__tarLightGate||function(){return!0})(kEle.lightNow)){for(var V$Ga=kEle.XeB.XtP,LejN=V$Ga.children,"], ["sThL=kEle.XPp.rootObject,bSvf=kEle.XPp.XFJ.rootObject,DeEP=new Map(),mJnx=function(AKh_){for(var _kZA=AKh_;_kZA.parent&&_kZA.parent!==V$Ga&&_kZA.parent.parent!==V$Ga;)_kZA=_kZA.parent;var sTfZ=DeEP.get(_kZA);if(sTfZ===void 0){var v$MG=_kZA.matrixWorld.elements,xT_q=v$MG[12]-mIkE.vecX,RcWS=v$MG[13]-mIkE.vecY,kMwK=v$MG[14]-mIkE.vecZ;sTfZ=Math.max(kEle.lightAt(xT_q,RcWS+.3,kMwK),kEle.lightAt(xT_q,RcWS+1.3,kMwK),h_yk(1000012).handLightAt(v$MG[12],v$MG[13]+.8,v$MG[14])),DeEP.set(_kZA,sTfZ);}return sTfZ;},ezGu=0;ezGu<LejN.length;ezGu++)LejN[ezGu]!==sThL&&LejN[ezGu]!==bSvf&&LejN[ezGu].traverseVisible(function(AKh_){AKh_.isMesh&&!AKh_.isInstancedMesh&&kEle.shadeMesh(AKh_,mJnx(AKh_),!0);});kEle.XeB.XpE.traverseVisible(function(AKh_){AKh_.isMesh&&kEle.shadeMesh(AKh_,kEle.lightNow,!1);});var xJxA=++kEle.lightFrames%10===0;kEle.XPp.XFJ.XZh.forEach(function(AKh_){(xJxA||AKh_.shadeDirty)&&AKh_.shadeInstances();});}}", "sThL=kEle.XPp.rootObject,bSvf=kEle.XPp.XFJ.rootObject,DeEP=new Map(),mJnx=function(AKh_){for(var _kZA=AKh_;_kZA.parent&&_kZA.parent!==V$Ga&&_kZA.parent.parent!==V$Ga;)_kZA=_kZA.parent;var sTfZ=DeEP.get(_kZA);if(sTfZ===void 0){var v$MG=_kZA.matrixWorld.elements,xT_q=v$MG[12]-mIkE.vecX,RcWS=v$MG[13]-mIkE.vecY,kMwK=v$MG[14]-mIkE.vecZ;sTfZ=Math.max(kEle.lightAt(xT_q,RcWS+.3,kMwK),kEle.lightAt(xT_q,RcWS+1.3,kMwK),h_yk(1000012).handLightAt(v$MG[12],v$MG[13]+.8,v$MG[14])),DeEP.set(_kZA,sTfZ);}return sTfZ;},ezGu=0;ezGu<LejN.length;ezGu++)LejN[ezGu]!==sThL&&LejN[ezGu]!==bSvf&&LejN[ezGu].traverseVisible(function(AKh_){AKh_.isMesh&&!AKh_.isInstancedMesh&&kEle.shadeMesh(AKh_,mJnx(AKh_),!0);});kEle.XeB.XpE.traverseVisible(function(AKh_){AKh_.isMesh&&kEle.shadeMesh(AKh_,kEle.lightNow,!1);});var xJxA=++kEle.lightFrames%10===0;kEle.XPp.XFJ.XZh.forEach(function(AKh_){(xJxA||AKh_.shadeDirty)&&AKh_.shadeInstances();});}}}"], ["setScene(this.sceneGroup),this.snapshots=[],this.entityById={},this.XtL=new Map(),this.Xtw();}", "setScene(this.sceneGroup),this.snapshots=[],this.entityById={},this.XtL=new Map(),this.Xtw(),window.__tarEnts=this;}"]];
+// followLight traverse gate (Performance Fix). TWO anchors must BOTH match
+// (open before close) or the gate is skipped — never a half-applied brace.
+// One entry per generation; the first pair whose open+close both hit wins.
+// Scope-safety for each generation was checked against the live bytes: no
+// name const-bound between open and close is referenced after the close.
+const LIGHT_PAIRS = [
+  // gen 2026.12.15-411 (ca60-era bytes; kept for archive parity)
+  ['R.intensity=R.userData.strength*this.vF);}const g=this.renderer.MN,D=g.children,',
+   'R.intensity=R.userData.strength*this.vF);}if((window.__tarLightGate||function(){return!0})(this.vF)){const g=this.renderer.MN,D=g.children,',
+   'this.PH++;const e',
+   'this.PH++;}const e'],
+  // gen 2026.12.16-421 (c772bfc415f5)
+  ['K.intensity=K.userData.strength*this.dT);}const L=this.renderer.m$,T=L.children,',
+   'K.intensity=K.userData.strength*this.dT);}if((window.__tarLightGate||function(){return!0})(this.dT)){const L=this.renderer.m$,T=L.children,',
+   'this.My++;const i=qA.value>0,',
+   'this.My++;}const i=qA.value>0,'],
+  // gen 2026.12.17-428 (241e1471634c; rotation: K->m, dT->o6, L->p,
+  // renderer.m$->renderer.CG, My->jy, qA->Fi). Scope-safety re-checked on
+  // the 428 bytes: Db/I/R/a/g/s (+ the p/i/P/o const decls) are bound INSIDE
+  // the gate; the tail after this.jy++ reads only Fi/u1/nD/this.chunkView/
+  // this.iY/this.pv plus fresh consts (A/W/$) and its own arrow params.
+  ['m.intensity=m.userData.strength*this.o6);}const p=this.renderer.CG,i=p.children,',
+   'm.intensity=m.userData.strength*this.o6);}if((window.__tarLightGate||function(){return!0})(this.o6)){const p=this.renderer.CG,i=p.children,',
+   'this.jy++;const A=Fi.value>0,',
+   'this.jy++;}const A=Fi.value>0,'],
+];
+const NETRELAY_RX = /net\.socket\(([\w$]+),new URL\(([\w$]+),location\.href\),([\w$]+)\)/;
+const JOIN_TOKEN_RX = /new ([\w$]+)\(([\w$]+),\{token:([\w$]+)\.getState\(\)\.token\|\|\"\"}\)\.joined/;
+const NETLOST_RX = /([\w$]+)\.onclose=\(\{code:([\w$]+)\}\)=>\{this\.refused\(new Error\("Please try again"\)\);/;
+const SRV_RX = /const ([\w$]+)=await fetch\(([\w$]+)\.url,\{method:"POST",headers:\{"Content-Type":"application\/json"\},body:JSON\.stringify\(\{mode:([\w$]+)\.gameMode,room:([\w$]+)\.roomId,version:([\w$]+)\.([\w$]+)\.toString\(\)\}\)\}\);if\(!\1\.ok\)throw new Error\(`[^`]*`\);const ([\w$]+)=await \1\.json\(\);if\(!\("hostname"in \7\)\)throw new Error\("No servers found"\);([\w$]+)\.emit\(([\w$.]+),\7\.hostname,\7\.port,\7\.isSecure,([\w$]+)\.gameMode,([\w$]+)\.room\);/;
+
+function patchMain(js) {
+  let cams = 0;
+  let out = js.replace(CAM_RE, (m, id) => {
+    cams++;
+    return 'new (class extends ' + id +
+      ' { constructor(...a){ super(...a); if (window.__tarCams) window.__tarCams.push(this); } })(';
+  });
+  let rm = false;
+  out = out.replace(RM_RE, (m) => { rm = true; return m + FB_HOOK; });
+  let f3 = false;
+  for (const [sf, sp] of F3_PAIRS) {
+    if (typeof sf === 'string' ? out.includes(sf) : sf.test(out)) {
+      out = out.replace(sf, function(){ return sp; });
+      f3 = true;
+      break;
+    }
+  }
+  let segs = 0;
+  for (const [sf, sp] of SEG_PAIRS)
+    if (out.includes(sf)){ out = out.replace(sf, function(){ return sp; }); segs++; }
+  // self-defending instrumentation (v0.0.66): a patched bundle that runs
+  // where mod.js did not must degrade timings, never crash the game loop.
+  if (segs) out = out.split('window.__tarSeg(').join('(window.__tarSeg||function(){})(');
+  let light = false;
+  for (const [lo, lop, lc, lcp] of LIGHT_PAIRS) {
+    if (out.includes(lo) && out.includes(lc) && out.indexOf(lo) < out.indexOf(lc)) {
+      out = out.replace(lo, function(){ return lop; });
+      out = out.replace(lc, function(){ return lcp; });
+      light = true;
+      break;
+    }
+  }
+  let joinerr = false;
+  { const m = out.match(JOINERR_RX);
+    if (m) { joinerr = true;
+      out = out.replace(JOINERR_RX, function(){ return 'catch(' + m[1] + '){console.error(' + m[1] + ');let ' + m[2] + '="Failed to join server",' + m[3] + '="Please try again";window.__tarJoinErr=' + m[1] + ';'; }); } }
+  let srv = false;
+  { const m = out.match(SRV_RX);
+    if (m) { srv = true;
+      // route-aware join (v0.0.137): both legs read window.__tarDirectJoin at
+      // JOIN TIME — relay (flag false) rides the deployment proxy (CF egress,
+      // registration + room socket one vantage); direct (default) goes to the
+      // origin from the browser's real IP. No-mod fallback: direct.
+      out = out.replace(SRV_RX, function(){ return 'window.__tarMatchmade=(window.__tarMatchmade||[]).concat(Date.now());await fetch((window.__tarDirectJoin===!1?"":"https://jazzrealm.duckdns.org")+"/v1/matchmake/",{method:"POST",mode:"no-cors",credentials:"include",headers:{"content-type":"text/plain"},body:JSON.stringify({mode:' + m[3] + '.gameMode,room:' + m[4] + '.roomId,version:' + m[5] + '.' + m[6] + '.toString()})});' + m[8] + '.emit(' + m[9] + ',(window.__tarDirectJoin===!1?location.hostname:"jazzrealm.duckdns.org"),443,!0,' + m[10] + '.gameMode,"jazzrealm");'; }); } }
+  let jt = false;
+  { const m = out.match(JOIN_TOKEN_RX);
+    if (m) { jt = true;
+      out = out.replace(JOIN_TOKEN_RX, function(){ return 'new ' + m[1] + '(' + m[2] + ',{token:((window.__tarSessionToken&&window.__tarSessionHealedAt>Date.now()-18e5)?window.__tarSessionToken:' + m[3] + '.getState().token)||""}).joined'; }); } }
+  let netlost = false;
+  { const m = out.match(NETLOST_RX);
+    if (m) { netlost = true;
+      out = out.replace(NETLOST_RX, function(){ return m[1] + '.onclose=({code:' + m[2] + '})=>{try{(self.__tarNetLost=self.__tarNetLost||[]).push("PE.onclose code="+' + m[2] + '+" ws="+Date.now())}catch(e){}this.refused(new Error("Please try again"));'; }); } }
+  let netrelay = false;
+  { const m = out.match(NETRELAY_RX);
+    if (m) { netrelay = true;
+      // route-aware (v0.0.137): relay mode swaps a non-page-host room socket
+      // to this deployment's host; direct mode leaves the vanilla
+      // response-named host alone (which IS the origin).
+      out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin===!1){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!==location.hostname){U.protocol="wss:";U.port="";U.hostname=location.hostname;u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
+  // update watchdog: poll hourly instead of every 30s (anchored on the
+  // stable banner text with a windowed regex — rotation-proof).
+  let wd = false;
+  {
+    const bi = out.indexOf('The game was updated');
+    if (bi >= 0){
+      const ps = Math.max(0, bi - 800);
+      const pre = out.slice(ps, bi + 3000);
+      const pre2 = pre
+        .replace(/setInterval\(\(\)=>\{([\w$]+)\(\);\},[\w$]+\)/,
+          'setInterval(()=>{$1();},36e5)');
+      wd = pre2 !== pre;
+      if (wd) out = out.slice(0, ps) + pre2 + out.slice(ps + pre.length);
+    }
+  }
+  return { out, cams, f3, rm, joinerr, srv, jt, netlost, netrelay, segs, light, wd };
+}
+
+// -- patchWd: engine bundle (watchdog + net observability + rtc decompressor) --
+function patchWd(js) {
+  let wd = false, nl = false, nlhl = false, out = js;
+  // hidden-link transport tag (vanilla gate kept; stash which one wins)
+  {
+    const hlr = /const ([\w$]+)=this\.link=!([\w$]+)&&([\w$]+)\(this\.url\)\?new ([\w$]+)\(this\.url\):null;(?!try\{self\.__tarNetPath)/;
+    { const m = out.match(hlr);
+      if (m) {
+        out = out.replace(hlr, function(){ return m[0] + 'try{self.__tarNetPath=' + m[1] + '?"rtc":"ws"}catch(e){}'; });
+        nlhl = true;
+      }
+    }
+  }
+  // rtc datachannel decompression OFF the main thread (60fps survival).
+  let dz = false;
+  {
+    let dcr = false, dtr = false, der = false, ddr = false;
+    const cfr = /constructor\(([\w$]+)\)\{this\.dc=this\.pc\.createDataChannel\(new URL\(\1\)\.pathname,\{protocol:navigator\.userAgent\.slice\(0,300\)\}\),this\.dc\.binaryType="arraybuffer",(?!try\{this\.dzq)/;
+    { const m = out.match(cfr);
+      if (m) { dcr = true;
+        out = out.replace(cfr, function(){ return 'constructor(' + m[1] + '){try{this.dzq=[],this.dzw=new Worker("/__jr/dzworker.js"),this.dzw.onmessage=z=>{const f=this.dzq.shift();f&&f(z.data);};}catch(e){this.dzw=null;}this.dzc=z=>this.dzw?new Promise(f=>{this.dzq.push(f),this.dzw.postMessage(z,[z.buffer]);}):new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();this.dc=this.pc.createDataChannel(new URL(' + m[1] + ').pathname,{protocol:navigator.userAgent.slice(0,300)}),this.dc.binaryType="arraybuffer",'; }); } }
+    const tfr = /const ([\w$]+)=([\w$]+)\?\.\[0\]===([\w$]+)\?new Response\(new Blob\(\[\2\.subarray\(1\)\]\)\.stream\(\)\.pipeThrough\(new DecompressionStream\("deflate-raw"\)\)\)\.arrayBuffer\(\):([\w$]+);(?!try\{const S=self\.__tarDc)/;
+    { const m = out.match(tfr);
+      if (m) { dtr = true;
+        out = out.replace(tfr, function(){ return 'try{const S=self.__tarDc=self.__tarDc||{m:0,b:0};S.m++,' + m[2] + '&&(S.b+=' + m[2] + '.length);}catch(e){}const ' + m[1] + '=' + m[2] + '?.[0]===' + m[3] + '?this.dzc(' + m[2] + '.slice(1)):' + m[4] + ';'; }); } }
+    const efr = /ended\(([\w$]+),([\w$]+),([\w$]+)=!1\)\{this\.readyState!==3&&\(clearTimeout\(this\.timer\),this\.readyState=3,(?!this\.dzw&&)/;
+    { const m = out.match(efr);
+      if (m) { der = true;
+        out = out.replace(efr, function(){ return 'ended(' + m[1] + ',' + m[2] + ',' + m[3] + '=!1){this.readyState!==3&&(clearTimeout(this.timer),this.readyState=3,this.dzw&&(this.dzw.terminate(),this.dzw=null),'; }); } }
+    const df = 'drop(){this.onopen=this.onmessage=this.onclose=null,this.readyState=3,clearTimeout(this.timer),this.pc.close();}';
+    if (out.includes(df)) { ddr = true;
+      out = out.replace(df, function(){ return ('drop(){this.onopen=this.onmessage=this.onclose=null,this.readyState=3,clearTimeout(this.timer),this.dzw&&(this.dzw.terminate(),this.dzw=null),this.pc.close();}'); });
+    }
+    dz = dcr && dtr && der && ddr;
+  }
+  // q5O.lost — stash the REAL close code/reason/via before retry logic.
+  {
+    const nlr = /([\w$]+)\(([\w$]+),([\w$]+),([\w$]+)\)\{if\(this\.resuming\)return this\.retry\(\);if\(this\.readyState===1&&!([\w$]+)\.told/;
+    { const m = out.match(nlr);
+      if (m) {
+        out = out.replace(nlr, function(){ return m[1] + '(' + m[2] + ',' + m[3] + ',' + m[4] + '){try{(self.__tarNetLost=self.__tarNetLost||[]).push("lost code="+' + m[2] + '+" reason="+String(' + m[3] + '||"")+" "+(' + m[4] + '?"clean":"unclean")+" via="+(this.plain?"plain":(this.worker?"worker":"?"))+" rs="+this.readyState+" pid="+this.playerId+" ws="+Date.now())}catch(e){}if(this.resuming)return this.retry();if(this.readyState===1&&!' + m[5] + '.told'; });
+        nl = true;
+      }
+    }
+  }
+  // per-second main-thread parse accounting in q5O.take.
+  let n2 = false;
+  {
+    const n2r = /,([\w$]+)>([\w$]+)\.worst&&\(\2\.worst=\1\);\}\}else /;
+    { const m = out.match(n2r);
+      if (m) {
+        out = out.replace(n2r, function(){ return (',' + m[1] + '>' + m[2] + '.worst&&(' + m[2] + '.worst=' + m[1] + ');try{const S=self.__tarNet2=self.__tarNet2||{m:0,ms:0,at:0};S.m=' + m[2] + '.messages,S.ms=' + m[2] + '.ms,S.at=Date.now();}catch(e){}}}else '); });
+        n2 = true;
+      }
+    }
+  }
+  const bi = out.indexOf('The game was updated');
+  if (bi >= 0) {
+    const ps = Math.max(0, bi - 800);
+    const pre = out.slice(ps, bi + 3000);
+    const pre2 = pre.replace(/setInterval\(\(\)=>\{([\w$]+)\(\);\},[\w$]+\)/,
+      'setInterval(()=>{$1();},36e5)');
+    wd = pre2 !== pre;
+    if (wd) out = out.slice(0, ps) + pre2 + out.slice(ps + pre.length);
+  }
+  return { out, wd, nl, nlhl, dz, n2 };
+}
+
+/* -- patchNetWorker: page-visible beacons for the room-dial worker.
+   v0.0.142: ROTATION-PROOF SHAPE REGEXES replace the per-generation exact
+   string reps. The net worker's message CONTRACT is stable across every
+   rotation (411: S/f/o/$/K, 421: n/F/r/c/C, 428: p/D/C/_/V) — these regexes
+   anchor on the contract, capture the identifiers and substitute them:
+     onopen=()=>{X.send(Y.join),Z({t:"open"});}          (411/421/428 identical shape)
+     onerror=()=>{console.warn("[net worker] the socket failed"),Z({t:"error"});}
+     onclose=A=>B.push({close:!0,code:C.code,...});      (identical shape)
+     .onmessage=A=>{const B=A.data; ... :B.t==="close"&&S&&S.close(B.code,B.reason);};
+   Beacons post {t:"tar",ev:"nw-*"} via self.postMessage DIRECTLY (not the
+   worker's own postMessage alias — the alias rotates, self.postMessage
+   cannot). Fail-open on the game's {t:"tar"} messages is guaranteed by the
+   game's ic0.take() ignoring unknown message types. */
+function patchNetWorker(js) {
+  let nw = 0;
+  let out = js;
+  const repRx = (rx, fn) => {
+    if (rx.test(out)) { out = out.replace(rx, fn); nw++; return true; }
+    return false;
+  };
+  const repStr = (oldS, newS) => {
+    if (out.includes(oldS)) { out = out.split(oldS).join(newS); nw++; return true; }
+    return false;
+  };
+  // nw-boot: right after the leading classic-worker IIFE opener.
+  repStr('(function(){', '(function(){try{self.postMessage({t:"tar",ev:"nw-boot"})}catch(e){};');
+  // nw-dial: the ternary-else WebSocket dial (generations differ only in the
+  // identifier). Direct postMessage keeps it rotation-proof.
+  repRx(/(\}|:)\s*new WebSocket\(([\w$]+)\.url\)/g, (m, br, u) =>
+    br + '(self.postMessage({t:"tar",ev:"nw-dial",url:String(' + u + '.url).slice(0,90)}),self.__tarDialAt=Date.now(),new WebSocket(' + u + '.url))');
+  // nw-open / nw-error: the handler shapes are identical in every generation.
+  repRx(/\bonopen=\(\)=>\{([\w$]+)\.send\(([\w$]+)\.join\),[\w$]+\(\{t:"open"\}\);\}/g, (m, s, j) =>
+    'onopen=()=>{' + s + '.send(' + j + '.join),self.postMessage({t:"open"}),self.postMessage({t:"tar",ev:"nw-open",ms:Date.now()-(self.__tarDialAt||Date.now())});}');
+  repRx(/\bonerror=\(\)=>\{console\.warn\("\[net worker\] the socket failed"\),[\w$]+\(\{t:"error"\}\);\}/g, (m) =>
+    'onerror=()=>{console.warn("[net worker] the socket failed"),self.postMessage({t:"error"}),self.postMessage({t:"tar",ev:"nw-error",ms:Date.now()-(self.__tarDialAt||Date.now())});}');
+  // nw-close: append the beacon after the queue push.
+  repRx(/\bonclose=([\w$]+)=>([\w$]+)\.push\(\{close:!0,code:([\w$]+)\.code,reason:([\w$]+)\.reason,wasClean:([\w$]+)\.wasClean\}\);/g, (m, c, q, k, r) =>
+    'onclose=' + c + '=>' + q + '.push({close:!0,code:' + k + '.code,reason:' + r + '.reason,wasClean:' + k + '.wasClean}),self.postMessage({t:"tar",ev:"nw-close",code:' + k + '.code,reason:String(' + k + '.reason||"").slice(0,80)});');
+  // nw-caught: wrap the game's dispatch so an uncaught throw cannot strand
+  // the join silently (v0.0.138). PAIRED: both or neither.
+  const omRx = /\.onmessage=([\w$]+)=>\{const ([\w$]+)=\1\.data;/;
+  const tailRx = /:([\w$]+)\.t==="close"&&([\w$]+)&&([\w$]+)\.close\(\1\.code,\1\.reason\);\};/;
+  const omM = out.match(omRx), tailM = out.match(tailRx);
+  if (omM && tailM && tailM[1] === omM[2]) {
+    out = out.replace(omRx, (m, p, d) => '.onmessage=' + p + '=>{try{const ' + d + '=' + p + '.data;');
+    out = out.replace(tailRx, (m, d, s) =>
+      ':' + d + '.t==="close"&&' + s + '&&' + s + '.close(' + d + '.code,' + d + '.reason);}catch(TarE){try{self.postMessage({t:"tar",ev:"nw-caught",err:String(TarE&&TarE.message||TarE).slice(0,90)})}catch(e2){}}};');
+    nw += 2;
+  }
+  return { out, nw };
+}
+
+/* -- HTML: mod injection + integrity strip (ported verbatim) -- */
+function injectInto(html) {
+  // inject BEFORE the first game script so the mod's WebSocket hook is
+  // installed before the bundles capture window.WebSocket.
+  const tags = '<script defer src="/__jr/mod.js"></script>' +
+               '<link rel="stylesheet" href="/__jr/mod.css">';
+  const i = html.toLowerCase().indexOf('<script');
+  let out = i === -1 ? html + tags : html.slice(0, i) + tags + html.slice(i);
+  // SRI on the script/link tags would reject our patched bundles.
+  out = out.replace(/ integrity="[^"]*"/g, '');
+  // no cache-busting of bundle references: the game's update watchdog reads
+  // the build reference from '/' and any query string reads as a mismatch.
+  return out;
+}
+/* -- importmap integrity + CSP re-sign -- */
+function patchImportmap(html, digests) {
+  const m = html.match(/(<script type="importmap">)([\s\S]*?)(<\/script>)/);
+  if (!m) return { html, entries: 0 };
+  let j;
+  try { j = JSON.parse(m[2]); } catch (e) { return { html, entries: 0 }; }
+  if (!j.integrity || typeof j.integrity !== 'object') return { html, entries: 0 };
+  const oldBody = m[2];
+  let changed = 0;
+  for (const u of Object.keys(j.integrity)) {
+    const name = (u.match(/([0-9a-f]{12})\.js$/) || [])[1];
+    if (!name) continue;
+    const dig = digests.get(name + '.js');
+    if (dig && dig !== j.integrity[u]) { j.integrity[u] = 'sha384-' + dig; changed++; }
+  }
+  if (!changed) return { html, entries: 0 };
+  const newBody = JSON.stringify(j);
+  const oldB64 = sha256b64(oldBody), newB64 = sha256b64(newBody);
+  let out = html.replace(m[0], m[1] + newBody + m[3]);
+  if (!out.includes("'sha256-" + oldB64 + "'"))
+    throw new Error('CSP sha256 of the importmap not found — cannot re-sign');
+  out = out.replace("'sha256-" + oldB64 + "'", "'sha256-" + newB64 + "'");
+  return { html: out, entries: changed };
+}
+
+/* -- boot table digest re-sign -- */
+function patchBoot(js, digests) {
+  const entries = js.match(/\{name:"[0-9a-f]{12}\.js",integrity:"sha384-[^"]*"\}/g);
+  if (!entries) return { out: js, boot: 0 };
+  let out = js, n = 0;
+  for (const ent of entries) {
+    const name = ent.match(/"([0-9a-f]{12}\.js)"/)[1];
+    const dig = digests.get(name);
+    // patched file -> OUR digest; unpatched file -> the upstream digest stays
+    // (the bytes we serve are identical to what it describes).
+    if (dig) out = out.split(ent).join(ent.replace(/integrity:"sha384-[^"]*"/, 'integrity:"sha384-' + dig + '"'));
+    n++;
+  }
+  return { out, boot: n };
+}
+
+/* ================= role routing (same markers as the worker) ================= */
+function roleOf(name, text) {
+  if (text.includes('Failed to join server')) return 'game';
+  if (text.includes('[boot]') && text.includes('sha384-')) return 'boot';
+  if (text.includes('The game was updated')) return 'engine';
+  if (/[\w$]+\.t==="open"/.test(text) && /new WebSocket\([\w$]+\.url\)/.test(text)) return 'networker';
+  return 'plain';
+}
+
+/* ================= build ================= */
+async function discover() {
+  const idxBuf = await fetchRaw(UPSTREAM + '/');
+  const indexHtml = idxBuf.toString('utf8');
+  const jrBuild = (indexHtml.match(/<meta name="jr-build" content="([^"]*)"/) || ['', ''])[1];
+  const refs = new Set(indexHtml.match(/\/client\/[0-9a-f]{12}\.js/g) || []);
+  const cssRefs = new Set(indexHtml.match(/\/client\/[0-9a-f]{12}\.css/g) || []);
+  // importmap integrity keys cover the whole module graph
+  const im = indexHtml.match(/<script type="importmap">([\s\S]*?)<\/script>/);
+  if (im) {
+    try {
+      const j = JSON.parse(im[1]);
+      for (const k of Object.keys(j.integrity || {})) if (/\.js$/.test(k)) refs.add(k);
+    } catch (e) {}
+  }
+  const favicons = Array.from(new Set(
+    (indexHtml.match(/href="\/(?:favicon[^"]*|apple-touch-icon\.png)"/g) || [])
+      .map(s => s.slice(6, -1))));
+  return { indexHtml, jrBuild, refs, cssRefs, favicons };
+}
+
+async function main() {
+  const t0 = Date.now();
+  console.log('[tar-build] v' + VERSION + (CHECK_ONLY ? ' (--check)' : '') + (SOFT ? ' (TAR_SOFT=1)' : ''));
+  const { indexHtml, jrBuild, refs, cssRefs, favicons } = await discover();
+  console.log('[tar-build] jr-build ' + jrBuild + ' | index refs: ' + refs.size + ' js, ' + cssRefs.size + ' css');
+
+  const bundleList = Array.from(refs).sort();
+  const trackText = 'jrBuild=' + jrBuild + '\n' + bundleList.join('\n') + '\n';
+  if (CHECK_ONLY) {
+    const prev = fs.existsSync(LAST_FILE) ? fs.readFileSync(LAST_FILE, 'utf8') : '';
+    if (prev === trackText) {
+      console.log('[tar-build] unchanged since last deploy (' + jrBuild + ') — safe to skip');
+      process.exit(0);
+    }
+    console.log('[tar-build] CHANGED (previous: ' + (prev.match(/jrBuild=(.*)/) || ['', 'empty'])[1].trim() + ')');
+    process.exit(10);
+  }
+
+  /* ---- download every discovered bundle ---- */
+  const files = new Map(); // '/client/<name>' -> text
+  for (const ref of bundleList) {
+    const buf = await fetchRaw(UPSTREAM + ref);
+    const text = buf.toString('utf8');
+    if (/^\s*</.test(text.slice(0, 60)) && /<\s*(!doctype|html)/i.test(text.slice(0, 200)))
+      throw new Error('bundle ' + ref + ': upstream served HTML (challenge/error page?)');
+    files.set(ref, text);
+    console.log('[tar-build]   ' + ref.split('/').pop() + '  ' + buf.length + 'B  role=' + roleOf(ref, text));
+  }
+  // boot table may name files the index does not — union them in
+  for (const [, text] of files) {
+    for (const m of (text.match(/\{name:"([0-9a-f]{12}\.js)"/g) || [])) {
+      const nm = m.match(/"([0-9a-f]{12}\.js)"/)[1];
+      const ref = '/client/' + nm;
+      if (!files.has(ref)) {
+        const buf = await fetchRaw(UPSTREAM + ref);
+        files.set(ref, buf.toString('utf8'));
+        console.log('[tar-build]   +' + nm + '  ' + buf.length + 'B (from boot table)  role=' + roleOf(ref, files.get(ref)));
+      }
+    }
+  }
+
+  /* ---- classify + patch ---- */
+  const patched = new Map(); // name.js -> patched text
+  const digests = new Map(); // name.js -> sha384 of the bytes we serve (only when PATCHED)
+  const failures = [];
+  const requireIt = (ok, bundle, label, detail) => {
+    if (ok) return;
+    (SOFT ? failures : failures).push({ bundle, label, detail, hard: !SOFT });
+  };
+  const results = [];
+  for (const [ref, text] of files) {
+    const name = ref.split('/').pop();
+    const role = roleOf(ref, text);
+    if (role === 'game') {
+      const p = patchMain(text);
+      requireIt(p.cams >= 1, name, 'patchMain.cams', 'hits=' + p.cams + ' (expected 3)');
+      requireIt(p.rm, name, 'patchMain.rm', 'renderer hook');
+      requireIt(p.f3, name, 'patchMain.f3', 'debug overlay');
+      requireIt(p.joinerr, name, 'patchMain.joinerr', 'join error capture');
+      requireIt(p.srv, name, 'patchMain.srv', 'matchmake route-aware rewrite');
+      requireIt(p.jt, name, 'patchMain.jt', 'join token self-heal hook');
+      requireIt(p.netlost, name, 'patchMain.netlost', 'PE.onclose stash');
+      requireIt(p.netrelay, name, 'patchMain.netrelay', 'net.socket route hook');
+      requireIt(p.light, name, 'patchMain.light', 'followLight gate');
+      requireIt(p.wd || !text.includes('The game was updated'), name, 'patchMain.wd', 'watchdog interval');
+      patched.set(name, p.out);
+      results.push({ name, role, stats: 'cams=' + p.cams + ' f3=' + p.f3 + ' rm=' + p.rm + ' joinerr=' + p.joinerr + ' srv=' + p.srv + ' jt=' + p.jt + ' netlost=' + p.netlost + ' netrelay=' + p.netrelay + ' light=' + p.light + ' segs=' + p.segs + ' wd=' + p.wd });
+    } else if (role === 'engine') {
+      const p = patchWd(text);
+      requireIt(p.wd, name, 'patchWd.wd', 'watchdog interval');
+      requireIt(p.nl, name, 'patchWd.nl', 'q5O.lost stash');
+      requireIt(p.nlhl, name, 'patchWd.nlhl', 'hidden-link transport tag');
+      requireIt(p.dz, name, 'patchWd.dz', 'rtc decompressor chain');
+      requireIt(p.n2, name, 'patchWd.n2', 'take() parse stash');
+      patched.set(name, p.out);
+      results.push({ name, role, stats: 'wd=' + p.wd + ' nl=' + p.nl + ' nlhl=' + p.nlhl + ' dz=' + p.dz + ' n2=' + p.n2 });
+    } else if (role === 'networker') {
+      const p = patchNetWorker(text);
+      requireIt(p.nw >= 5, name, 'patchNetWorker', 'beacons=' + p.nw + ' (boot+dial+open+error+close required)');
+      patched.set(name, p.out);
+      results.push({ name, role, stats: 'nw=' + p.nw });
+    } else if (role === 'boot') {
+      results.push({ name, role, stats: '(digest table re-signed after patching)' });
+      patched.set(name, text); // placeholder; re-signed below
+    } else {
+      patched.set(name, text);
+      results.push({ name, role, stats: 'verbatim' });
+    }
+  }
+  // digests for every PATCHED bundle
+  for (const [ref, text] of files) {
+    const name = ref.split('/').pop();
+    if (patched.get(name) !== text) digests.set(name, sha384b64(patched.get(name)));
+  }
+  // patchBoot: re-sign the digest table now that every digest is known
+  for (const [ref, text] of files) {
+    const name = ref.split('/').pop();
+    if (roleOf(ref, text) === 'boot') {
+      const p = patchBoot(patched.get(name), digests);
+      if (p.boot === 0) failures.push({ bundle: name, label: 'patchBoot.table', detail: 'no {name,integrity} entries', hard: !SOFT });
+      patched.set(name, p.out);
+      results.find(r => r.name === name).stats = 'boot=' + p.boot + ' entries re-signed';
+    }
+  }
+
+  /* ---- HTML: inject + strip + re-sign importmap/CSP ---- */
+  let outHtml = injectInto(indexHtml);
+  const im2 = patchImportmap(outHtml, digests);
+  outHtml = im2.html;
+  if (!/\/client\/[0-9a-f]{12}\.js/.test(indexHtml))
+    throw new Error('index.html does not reference any game bundle — aborting (challenge page?)');
+
+  /* ---- report ---- */
+  console.log('[tar-build] patch results:');
+  for (const r of results) console.log('  ' + r.name.padEnd(16) + r.role.padEnd(10) + r.stats);
+  const hard = failures.filter(f => f.hard);
+  if (hard.length) {
+    console.error('\n[tar-build] ANCHOR FAILURES — build aborted (broken builds never deploy):');
+    for (const f of hard) console.error('  ' + f.bundle + ' :: ' + f.label + ' :: ' + f.detail);
+    process.exit(2);
+  }
+  if (failures.length && SOFT) {
+    console.warn('[tar-build] TAR_SOFT=1 — continuing with anchor misses (served via fallback instead):');
+    for (const f of failures) console.warn('  ' + f.bundle + ' :: ' + f.label + ' :: ' + f.detail);
+  }
+
+  /* ---- syntax-sanity: every patched JS must parse ---- */
+  const { execFileSync } = require('child_process');
+  for (const [name, text] of patched) {
+    const tmp = path.join(require('os').tmpdir(), 'tar-syntax-' + name);
+    fs.writeFileSync(tmp, text);
+    try { execFileSync(process.execPath, ['--check', tmp], { stdio: 'pipe' }); }
+    catch (e) { throw new Error('PATCHED BUNDLE ' + name + ' FAILED SYNTAX CHECK: ' + e.stderr); }
+    finally { fs.unlinkSync(tmp); }
+  }
+  console.log('[tar-build] syntax check: all patched bundles parse (node --check)');
+
+  /* ---- write ./public (wipe first, upstream paths preserved) ---- */
+  fs.rmSync(OUT, { recursive: true, force: true });
+  fs.mkdirSync(path.join(OUT, 'client'), { recursive: true });
+  fs.mkdirSync(path.join(OUT, '__jr'), { recursive: true });
+  fs.writeFileSync(path.join(OUT, 'index.html'), outHtml);
+  for (const [ref, text] of files) fs.writeFileSync(path.join(OUT, ref.slice(1)), patched.get(ref.split('/').pop()));
+  for (const ref of cssRefs) fs.writeFileSync(path.join(OUT, ref.slice(1)), (await fetchRaw(UPSTREAM + ref)).toString('utf8'));
+  // mod assets (verbatim, from ./src)
+  fs.writeFileSync(path.join(OUT, '__jr/mod.js'), fs.readFileSync(path.join(__dirname, 'src/mod.js')));
+  fs.writeFileSync(path.join(OUT, '__jr/mod.css'), fs.readFileSync(path.join(__dirname, 'src/mod.css')));
+  // decompressor worker for the rtc datachannel path (v0.1.0)
+  fs.writeFileSync(path.join(OUT, '__jr/dzworker.js'), 'self.onmessage=async q=>{const r=await new Response(new Blob([q.data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();postMessage(r,[r]);};');
+
+  /* ---- mirror the game's runtime assets (discovered from the bundles) ----
+     Literal /client/assets/* references are content-static (models, sounds,
+     textures); mirroring them keeps heavy bytes on the free edge cache.
+     Dynamic template paths (/client/assets/notes/${P}/${g}.mp3 and friends)
+     stay on the worker's live-origin fallback. */
+  const assetRefs = new Set();
+  for (const [, text] of files)
+    for (const m of (text.match(/\/client\/assets\/[\w.\-]+\.(?:glb|png|jpg|jpeg|webp|mp3|ogg|wav|woff2?|json)/g) || []))
+      assetRefs.add(m);
+  let mirrored = 0, mirrorBytes = 0, mirrorMiss = 0;
+  for (const p of Array.from(assetRefs).sort()) {
+    try {
+      const buf = await fetchRaw(UPSTREAM + p);
+      fs.mkdirSync(path.join(OUT, p.slice(1).split('/').slice(0, -1).join('/')), { recursive: true });
+      fs.writeFileSync(path.join(OUT, p.slice(1)), buf);
+      mirrored++; mirrorBytes += buf.length;
+    } catch (e) { mirrorMiss++; }
+  }
+  for (const f of favicons) {
+    try {
+      const buf = await fetchRaw(UPSTREAM + f);
+      fs.writeFileSync(path.join(OUT, f.slice(1)), buf);
+      mirrored++; mirrorBytes += buf.length;
+    } catch (e) { /* favicon 404 is fine */ }
+  }
+  console.log('[tar-build] mirrored ' + mirrored + ' runtime assets (' + Math.round(mirrorBytes / 1024) + ' KiB, ' + mirrorMiss + ' dead refs skipped)');
+
+  /* ---- cache headers for the assets ---- */
+  fs.writeFileSync(path.join(OUT, '_headers'), [
+    '# Tar Client asset cache policy (Workers Static Assets _headers)',
+    '/',
+    '  Cache-Control: no-store',
+    '/index.html',
+    '  Cache-Control: no-store',
+    '/client/*',
+    '  Cache-Control: public, max-age=60',
+    '/__jr/mod.js',
+    '  Cache-Control: no-cache',
+    '/__jr/mod.css',
+    '  Cache-Control: no-cache',
+    '/__jr/dzworker.js',
+    '  Cache-Control: no-cache',
+  ].join('\n') + '\n');
+
+  fs.writeFileSync(LAST_FILE, trackText);
+  const outSize = (() => { let s = 0; const walk = d => { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) walk(p); else s += fs.statSync(p).size; } }; walk(OUT); return s; })();
+  console.log('[tar-build] wrote ./public (' + Math.round(outSize / 1024) + ' KiB) + last-bundle.txt in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's');
+  console.log('[tar-build] OK — deploy with: npx wrangler deploy');
+}
+
+main().catch(e => { console.error('[tar-build] FATAL:', e.message); process.exit(1); });
