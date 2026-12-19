@@ -1,12 +1,12 @@
-jrBuild=2026.12.19-438 c2e59e
-/client/17ae5311aa3a.js
-/client/4e1249b86e5c.js
-/client/718e207ef18f.js
-/client/7baebe0700a3.js
-/client/93ea9e6bae24.js
-/client/ae30cb791b55.js
-/client/bab15c1efc48.js
-/client/c58759db42bd.js
-/client/d66a0b22b77b.js
-/client/d89631ba87ce.js
-/client/f60a7c640ae1.js
+jrBuild=2026.12.19-442 5deca3
+/client/0689eb81f17c.js
+/client/2ed06dc651ac.js
+/client/5a2b9b54b118.js
+/client/5f23dcc1a047.js
+/client/8481cc991435.js
+/client/8a01f9e0e4ad.js
+/client/8eb8c59de752.js
+/client/ad4697db69a0.js
+/client/b111bc363cf6.js
+/client/b54c1fdcfa49.js
+/client/d84364dbf89d.js
