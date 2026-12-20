@@ -49,7 +49,7 @@
 */
 
 
-const VERSION = '0.0.142b';
+const VERSION = '0.0.142c';
 
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
