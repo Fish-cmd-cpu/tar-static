@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142b.
+/* Tar Client build pipeline — v0.0.142c.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142b';
+const VERSION = '0.0.142c';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -68,7 +68,9 @@ const sha256b64 = t => crypto.createHash('sha256').update(t, 'utf8').digest('bas
 // [\w$]+ — minified class/property names can start with $ (camera was $J in
 // gen 117; the renderer class will be eventually too)
 const CAM_RE = /new ([\w$]+)\((?=[^(),]+,window\.innerWidth\/window\.innerHeight,[\d.]+,1e3\))/g;
-const RM_RE = /new ([\w$]+)\(\{canvas:this\.[\w$]+,antialias:!1,powerPreference:"high-performance"\}\)/;
+// v0.0.142c: powerPreference moved into the string table (O(248)) on 454 —
+// accept both the literal and the lookup form.
+const RM_RE = /new ([\w$]+)\(\{canvas:this\.[\w$]+,antialias:!1,powerPreference:(?:"high-performance"|[\w$]+\(\d+\))\}\)/;
 const FB_HOOK = ',window.__tarRm=this';
 // join-failure capture — shape regex, captured identifiers substituted below.
 const JOINERR_RX = /catch\(([\w$]+)\)\{console\.error\(\1\);let ([\w$]+)="Failed to join server",([\w$]+)="Please try again";(?!window\.__tarJoinErr)/;
@@ -111,8 +113,16 @@ const LIGHT_PAIRS = [
 ];
 const NETRELAY_RX = /net\.socket\(([\w$]+),new URL\(([\w$]+),location\.href\),([\w$]+)\)/;
 const JOIN_TOKEN_RX = /new ([\w$]+)\(([\w$]+),\{token:([\w$]+)\.getState\(\)\.token\|\|\"\"}\)\.joined/;
-const NETLOST_RX = /([\w$]+)\.onclose=\(\{code:([\w$]+)\}\)=>\{this\.refused\(new Error\("Please try again"\)\);/;
-const SRV_RX = /const ([\w$]+)=await fetch\(([\w$]+)\.url,\{method:"POST",headers:\{"Content-Type":"application\/json"\},body:JSON\.stringify\(\{mode:([\w$]+)\.gameMode,room:([\w$]+)\.roomId,version:([\w$]+)\.([\w$]+)\.toString\(\)\}\)\}\);if\(!\1\.ok\)throw new Error\(`[^`]*`\);const ([\w$]+)=await \1\.json\(\);if\(!\("hostname"in \7\)\)throw new Error\("No servers found"\);([\w$]+)\.emit\(([\w$.]+),\7\.hostname,\7\.port,\7\.isSecure,([\w$]+)\.gameMode,([\w$]+)\.room\);/;
+// v0.0.142c: capture the refused() error expression — 454 passes a string-
+// table lookup (O(198)) instead of the literal "Please try again"; the
+// replacement preserves whichever expression the bundle uses.
+const NETLOST_RX = /([\w$]+)\.onclose=\(\{code:([\w$]+)\}\)=>\{this\.refused\(new Error\(("Please try again"|[\w$]+\(\d+\))\)\);(?!try\{\(self\.__tarNetLost)/;
+// v0.0.142c: the 454 string-table rotation swapped the literal
+// "application/json" header and the "No servers found" error for O(n)
+// lookups; the captured group ORDER is identical (fetch var, url obj,
+// mode obj, room obj, version obj+prop, json var, emit receiver, emit
+// event, gameMode obj, room obj) so the replacement below is unchanged.
+const SRV_RX = /const ([\w$]+)=await fetch\(([\w$]+)\.url,\{method:"POST",headers:\{"Content-Type":(?:"application\/json"|[\w$]+\(\d+\))\},body:JSON\.stringify\(\{mode:([\w$]+)\.gameMode,room:([\w$]+)\.roomId,version:([\w$]+)\.([\w$]+)\.toString\(\)\}\)\}\);if\(!\1\.ok\)throw new Error\(`[^`]*`\);const ([\w$]+)=await \1\.json\(\);if\(!\("hostname"in \7\)\)throw new Error\((?:"No servers found"|[\w$]+\(\d+\))\);([\w$]+)\.emit\(([\w$.]+),\7\.hostname,\7\.port,\7\.isSecure,([\w$]+)\.gameMode,([\w$]+)\.room\);/;
 
 function patchMain(js) {
   let cams = 0;
@@ -174,6 +184,18 @@ function patchMain(js) {
   { const m = out.match(JOINERR_RX);
     if (m) { joinerr = true;
       out = out.replace(JOINERR_RX, function(){ return 'catch(' + m[1] + '){console.error(' + m[1] + ');let ' + m[2] + '="Failed to join server",' + m[3] + '="Please try again";window.__tarJoinErr=' + m[1] + ';'; }); } }
+  // v0.0.142c: build 454 moved every user-facing string into a string table
+  // (O(198)-style lookups) and reshaped the join-failure catch from
+  // `let Y="Failed to join server",Z="Please try again";` into
+  // `catch(X){console.error(X),UI(Xa.f_),V({messageTitle:O(216),messageText:O(109)})}`.
+  // Same purpose, new shape: stash the raw caught value for the mod's join
+  // toast, right after console.error (verified UNIQUE in the 454 game bundle).
+  if (!joinerr) {
+    const JOINERR_RX2 = /catch\(([\w$]+)\)\{console\.error\(\1\),(?!window\.__tarJoinErr)([\w$]+\([\w$]+\.[\w$]+\),[\w$]+\(\{messageTitle:[\w$]+\(\d+\),messageText:[\w$]+\(\d+\)\}\))/;
+    const m2 = out.match(JOINERR_RX2);
+    if (m2) { joinerr = true;
+      out = out.replace(JOINERR_RX2, function(){ return 'catch(' + m2[1] + '){console.error(' + m2[1] + '),window.__tarJoinErr=' + m2[1] + ',' + m2[2]; }); }
+  }
   let srv = false;
   { const m = out.match(SRV_RX);
     if (m) { srv = true;
@@ -200,7 +222,7 @@ function patchMain(js) {
   let netlost = false;
   { const m = out.match(NETLOST_RX);
     if (m) { netlost = true;
-      out = out.replace(NETLOST_RX, function(){ return m[1] + '.onclose=({code:' + m[2] + '})=>{try{(self.__tarNetLost=self.__tarNetLost||[]).push("PE.onclose code="+' + m[2] + '+" ws="+Date.now())}catch(e){}this.refused(new Error("Please try again"));'; }); } }
+      out = out.replace(NETLOST_RX, function(){ return m[1] + '.onclose=({code:' + m[2] + '})=>{try{(self.__tarNetLost=self.__tarNetLost||[]).push("PE.onclose code="+' + m[2] + '+" ws="+Date.now())}catch(e){}this.refused(new Error(' + m[3] + '));'; }); } }
   let netrelay = false;
   { const m = out.match(NETRELAY_RX);
     if (m) { netrelay = true;
@@ -291,14 +313,33 @@ function patchWd(js) {
       }
     }
   }
-  const bi = out.indexOf('The game was updated');
-  if (bi >= 0) {
-    const ps = Math.max(0, bi - 800);
-    const pre = out.slice(ps, bi + 3000);
-    const pre2 = pre.replace(/setInterval\(\(\)=>\{([\w$]+)\(\);\},[\w$]+\)/,
-      'setInterval(()=>{$1();},36e5)');
-    wd = pre2 !== pre;
-    if (wd) out = out.slice(0, ps) + pre2 + out.slice(ps + pre.length);
+  // update watchdog: poll hourly instead of every 30s. Two locators:
+  //   (a) v0.0.142c — the 454+ checker (the banner string is GONE from the
+  //       bundles): `async function X(){if(A||document.hidden)return;const B=await
+  //       fetch("/",{cache:"no-store"})...` — capture the checker fn name and
+  //       rewrite ITS setInterval (verified unique in the 454 engine).
+  //   (b) legacy banner window (411-445): the old ±800/3000 slice around
+  //       'The game was updated'.
+  {
+    const cm = out.match(/async function ([\w$]+)\(\)\{if\([\w$]+\|\|document\.hidden\)return;const [\w$]+=await fetch\("\/",\{cache:"no-store"\}\)/);
+    if (cm) {
+      const ivm = out.match(new RegExp('setInterval\\(\\(\\)=>\\{' + cm[1] + '\\(\\);\\},([\\w$]+)\\)'));
+      if (ivm) {
+        out = out.split(ivm[0]).join('setInterval(()=>{' + cm[1] + '();},36e5)');
+        wd = true;
+      }
+    }
+  }
+  if (!wd) {
+    const bi = out.indexOf('The game was updated');
+    if (bi >= 0) {
+      const ps = Math.max(0, bi - 800);
+      const pre = out.slice(ps, bi + 3000);
+      const pre2 = pre.replace(/setInterval\(\(\)=>\{([\w$]+)\(\);\},[\w$]+\)/,
+        'setInterval(()=>{$1();},36e5)');
+      wd = pre2 !== pre;
+      if (wd) out = out.slice(0, ps) + pre2 + out.slice(ps + pre.length);
+    }
   }
   return { out, wd, nl, nlhl, dz, n2 };
 }
@@ -410,11 +451,19 @@ function patchBoot(js, digests) {
   return { out, boot: n };
 }
 
-/* ================= role routing (same markers as the worker) ================= */
+/* ================= role routing (same markers as the worker) =================
+   v0.0.142c: build 454 rotated the role markers — "Failed to join server"
+   and "The game was updated" moved into the string table (O(n) lookups, the
+   literals are GONE from the bundles). New shape anchors, verified against
+   the live 454 set (and safe for 411-445):
+     game   = carries the matchmake flow (matchmake + roomId literals)
+     engine = carries the transports (createDataChannel + DecompressionStream)
+   Order matters: game is checked before engine (the 454 engine also has
+   gameMode/hostname literals), boot before engine, networker LAST. */
 function roleOf(name, text) {
-  if (text.includes('Failed to join server')) return 'game';
+  if (text.includes('Failed to join server') || (text.includes('matchmake') && text.includes('roomId'))) return 'game';
   if (text.includes('[boot]') && text.includes('sha384-')) return 'boot';
-  if (text.includes('The game was updated')) return 'engine';
+  if (text.includes('The game was updated') || (text.includes('createDataChannel') && text.includes('DecompressionStream'))) return 'engine';
   if (/[\w$]+\.t==="open"/.test(text) && /new WebSocket\([\w$]+\.url\)/.test(text)) return 'networker';
   return 'plain';
 }
@@ -622,7 +671,17 @@ async function main() {
   const cssText = fs.readFileSync(path.join(__dirname, 'src/mod.css'), 'utf8');
   if (cssText.length < 200)
     throw new Error('src/mod.css is truncated (' + cssText.length + 'B)');
-  const DZ_SRC = 'self.onmessage=async q=>{const r=await new Response(new Blob([q.data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();postMessage(r,[r]);};';
+  /* v0.0.142c: the dz worker now SERIALIZES its replies. The old shim ran
+     every onmessage handler `async` CONCURRENTLY — two decompressions in
+     flight could postMessage out of arrival order, and the engine's
+     `this.dzq.shift()` resolver pairing would then hand snapshot N's bytes
+     to snapshot N+1's decoder: corrupted state, a throw inside the
+     engine's delivery chain, and the vanilla `()=>this.ended(1006)` — a
+     SILENT disconnect (no toast). Chain-serializing the worker restores a
+     strict reply-order == request-order contract (a rejected decompression
+     is swallowed; the main thread's 4s timeout then self-heals that one
+     message via the inline path, exactly like v0.0.142b). */
+  const DZ_SRC = 'let p=Promise.resolve();self.onmessage=q=>{p=p.then(async()=>{const r=await new Response(new Blob([q.data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();postMessage(r,[r]);}).catch(()=>{});};';
   const dzTmp = path.join(require('os').tmpdir(), 'tar-syntax-dz.js');
   fs.writeFileSync(dzTmp, DZ_SRC);
   try { execFileSync(process.execPath, ['--check', dzTmp], { stdio: 'pipe' }); }
