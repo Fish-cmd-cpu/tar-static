@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142c.
+/* Tar Client build pipeline — v0.0.142d.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142c';
+const VERSION = '0.0.142d';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -277,11 +277,28 @@ function patchWd(js) {
     const cfr = /constructor\(([\w$]+)\)\{this\.dc=this\.pc\.createDataChannel\(new URL\(\1\)\.pathname,\{protocol:navigator\.userAgent\.slice\(0,300\)\}\),this\.dc\.binaryType="arraybuffer",(?!try\{this\.dzq)/;
     { const m = out.match(cfr);
       if (m) { dcr = true;
-        out = out.replace(cfr, function(){ return 'constructor(' + m[1] + '){try{this.dzq=[],this.dzw=new Worker("/__jr/dzworker.js"),this.dzw.onerror=()=>{try{this.dzdead=1,this.dzw=null}catch(e){}},this.dzw.onmessage=z=>{const f=this.dzq.shift();f&&f(z.data);};}catch(e){this.dzw=null;}this.dzci=z=>new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();this.dzc=z=>{if(this.dzdead||!this.dzw)return this.dzci(z);const p=new Promise(f=>{try{const c=z.slice(0);this.dzq.push(f),this.dzw.postMessage(c,[c.buffer])}catch(e){f(null)}}),t=new Promise(f=>setTimeout(()=>f(null),4000));return Promise.race([p,t]).then(r=>r?r:(this.dzdead=1,this.dzw&&this.dzw.terminate&&this.dzw.terminate(),this.dzw=null,this.dzci(z)))};this.dc=this.pc.createDataChannel(new URL(' + m[1] + ').pathname,{protocol:navigator.userAgent.slice(0,300)}),this.dc.binaryType="arraybuffer",'; }); } }
-    const tfr = /const ([\w$]+)=([\w$]+)\?\.\[0\]===([\w$]+)\?new Response\(new Blob\(\[\2\.subarray\(1\)\]\)\.stream\(\)\.pipeThrough\(new DecompressionStream\("deflate-raw"\)\)\)\.arrayBuffer\(\):([\w$]+);(?!try\{const S=self\.__tarDc)/;
+        /* v0.0.142d: PARALLEL dz chain. The 142c worker serialized replies
+           (strict FIFO) which made snapshot N+1's decompression WAIT for N's
+           round-trip — per-message added latency on the rtc path read as
+           "slight visual choppiness of players and mobs". The worker now
+           decompresses CONCURRENTLY (like the vanilla inline path) and tags
+           each reply with its request index; the main thread resolves the
+           matching waiter directly. ORDER SAFETY: the engine's own p3A.queue
+           chain (vanilla code) still delivers through
+           queue=queue.then(()=>n) — link k completes before link k+1 runs —
+           so out-of-order replies can never reorder DELIVERY. Failure
+           semantics: reply {i,r} success; reply {i} (no r) = that one
+           message failed -> inline fallback for it, worker KEPT; 4s silence
+           = hung worker -> dzdead kill + inline (the 142b self-heal). */
+        out = out.replace(cfr, function(){ return 'constructor(' + m[1] + '){try{this.dzq=Object.create(null),this.dzqi=0,this.dzw=new Worker("/__jr/dzworker.js"),this.dzw.onerror=()=>{try{this.dzdead=1,this.dzw=null}catch(e){}},this.dzw.onmessage=z=>{try{const TarZ=z.data,TarF=TarZ&&this.dzq[TarZ.i];delete this.dzq[TarZ.i];TarF&&TarF(TarZ.r);}catch(e){}};}catch(e){this.dzw=null;}this.dzci=z=>new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();this.dzc=z=>{if(this.dzdead||!this.dzw)return this.dzci(z);const p=new Promise(f=>{try{const c=z.slice(0),TarI=++this.dzqi;this.dzq[TarI]=f,this.dzw.postMessage({c:c,i:TarI},[c.buffer])}catch(e){f(void 0)}}),t=new Promise(f=>setTimeout(()=>f(null),4000));return Promise.race([p,t]).then(r=>r&&r.byteLength>=0?r:(r===null&&(this.dzdead=1,this.dzw&&this.dzw.terminate&&this.dzw.terminate(),this.dzw=null),this.dzci(z)))};this.dc=this.pc.createDataChannel(new URL(' + m[1] + ').pathname,{protocol:navigator.userAgent.slice(0,300)}),this.dc.binaryType="arraybuffer",'; }); } }
+    /* v0.0.142d: the injected stats object is named TarD, not S — the 490
+       engine's message var IS S, and the old injection shadowed it, so the
+       byte counter added the stats object's own length (NaN). Also fixed the
+       idempotency lookahead to match the new name. */
+    const tfr = /const ([\w$]+)=([\w$]+)\?\.\[0\]===([\w$]+)\?new Response\(new Blob\(\[\2\.subarray\(1\)\]\)\.stream\(\)\.pipeThrough\(new DecompressionStream\("deflate-raw"\)\)\)\.arrayBuffer\(\):([\w$]+);(?!try\{const TarD=self\.__tarDc)/;
     { const m = out.match(tfr);
       if (m) { dtr = true;
-        out = out.replace(tfr, function(){ return 'try{const S=self.__tarDc=self.__tarDc||{m:0,b:0};S.m++,' + m[2] + '&&(S.b+=' + m[2] + '.length);}catch(e){}const ' + m[1] + '=' + m[2] + '?.[0]===' + m[3] + '?this.dzc(' + m[2] + '.slice(1)):' + m[4] + ';'; }); } }
+        out = out.replace(tfr, function(){ return 'try{const TarD=self.__tarDc=self.__tarDc||{m:0,b:0};TarD.m++,' + m[2] + '&&(TarD.b+=' + m[2] + '.length);}catch(e){}const ' + m[1] + '=' + m[2] + '?.[0]===' + m[3] + '?this.dzc(' + m[2] + '.slice(1)):' + m[4] + ';'; }); } }
     const efr = /ended\(([\w$]+),([\w$]+),([\w$]+)=!1\)\{this\.readyState!==3&&\(clearTimeout\(this\.timer\),this\.readyState=3,(?!this\.dzw&&)/;
     { const m = out.match(efr);
       if (m) { der = true;
@@ -379,9 +396,13 @@ function patchNetWorker(js) {
     'onopen=()=>{' + s + '.send(' + j + '.join),self.postMessage({t:"open"}),self.postMessage({t:"tar",ev:"nw-open",ms:Date.now()-(self.__tarDialAt||Date.now())});}');
   repRx(/\bonerror=\(\)=>\{console\.warn\("\[net worker\] the socket failed"\),[\w$]+\(\{t:"error"\}\);\}/g, (m) =>
     'onerror=()=>{console.warn("[net worker] the socket failed"),self.postMessage({t:"error"}),self.postMessage({t:"tar",ev:"nw-error",ms:Date.now()-(self.__tarDialAt||Date.now())});}');
-  // nw-close: append the beacon after the queue push.
+  // nw-close: append the beacon after the queue push. v0.0.142d: a BLOCK
+  // body — the old comma-form left the beacon OUTSIDE the arrow, so it ran
+  // at open time with `o` out of scope (live-verified: nw-caught
+  // 'o is not defined' on every socket open) and the close beacon never
+  // fired. Inside the block, o is the close event — both work now.
   repRx(/\bonclose=([\w$]+)=>([\w$]+)\.push\(\{close:!0,code:([\w$]+)\.code,reason:([\w$]+)\.reason,wasClean:([\w$]+)\.wasClean\}\);/g, (m, c, q, k, r) =>
-    'onclose=' + c + '=>' + q + '.push({close:!0,code:' + k + '.code,reason:' + r + '.reason,wasClean:' + k + '.wasClean}),self.postMessage({t:"tar",ev:"nw-close",code:' + k + '.code,reason:String(' + k + '.reason||"").slice(0,80)});');
+    'onclose=' + c + '=>{' + q + '.push({close:!0,code:' + k + '.code,reason:' + r + '.reason,wasClean:' + k + '.wasClean});self.postMessage({t:"tar",ev:"nw-close",code:' + k + '.code,reason:String(' + k + '.reason||"").slice(0,80)});};');
   // nw-caught: wrap the game's dispatch so an uncaught throw cannot strand
   // the join silently (v0.0.138). PAIRED: both or neither.
   const omRx = /\.onmessage=([\w$]+)=>\{const ([\w$]+)=\1\.data;/;
@@ -616,6 +637,19 @@ async function main() {
   let outHtml = injectInto(indexHtml);
   const im2 = patchImportmap(outHtml, digests);
   outHtml = im2.html;
+  /* v0.0.142d: STRIP the origin's CSP meta (AFTER the importmap re-sign,
+     which still validates + rewrites the CSP sha as a consistency check).
+     WHY: connect-src 'self' ws: wss: has NO cross-origin https: entry, so
+     with the CSP intact the Direct route's registration POST to the origin
+     (no-cors text/plain, response ignored — origin verified to accept it,
+     v0.0.132) is blocked before it leaves the page and that opt-in route
+     dies as a bare "Failed to fetch" at the matchmake leg (the exact
+     v0.0.142b signature). The relay route never needed it — its
+     registration is same-origin — and crafting needs no workaround at all
+     since upstream build 490 fixed the vantage mismatch on its side. The
+     patched deployment is our own page (our patches + our mod are the only
+     code on it); the origin's CSP protects nothing here. */
+  outHtml = outHtml.replace(/<meta[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>/i, '');
   if (!/\/client\/[0-9a-f]{12}\.js/.test(indexHtml))
     throw new Error('index.html does not reference any game bundle — aborting (challenge page?)');
   // v0.0.142a: if we patched bundles but could not re-sign the importmap
@@ -671,17 +705,23 @@ async function main() {
   const cssText = fs.readFileSync(path.join(__dirname, 'src/mod.css'), 'utf8');
   if (cssText.length < 200)
     throw new Error('src/mod.css is truncated (' + cssText.length + 'B)');
-  /* v0.0.142c: the dz worker now SERIALIZES its replies. The old shim ran
-     every onmessage handler `async` CONCURRENTLY — two decompressions in
-     flight could postMessage out of arrival order, and the engine's
-     `this.dzq.shift()` resolver pairing would then hand snapshot N's bytes
-     to snapshot N+1's decoder: corrupted state, a throw inside the
-     engine's delivery chain, and the vanilla `()=>this.ended(1006)` — a
-     SILENT disconnect (no toast). Chain-serializing the worker restores a
-     strict reply-order == request-order contract (a rejected decompression
-     is swallowed; the main thread's 4s timeout then self-heals that one
-     message via the inline path, exactly like v0.0.142b). */
-  const DZ_SRC = 'let p=Promise.resolve();self.onmessage=q=>{p=p.then(async()=>{const r=await new Response(new Blob([q.data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();postMessage(r,[r]);}).catch(()=>{});};';
+  /* v0.0.142d: PARALLEL dz worker with tagged replies. History: the 142b
+     shim ran every decompression CONCURRENTLY but paired replies FIFO
+     (this.dzq.shift()) — overlapping decompressions replied out of order,
+     snapshot N's bytes reached snapshot N+1's decoder, and the delivery
+     chain died with the vanilla `()=>this.ended(1006)` (silent disconnect).
+     142c fixed the corruption by CHAIN-SERIALIZING the worker — correct,
+     but every message then waited for the previous round-trip (added
+     per-message latency = the "slight visual choppiness" on the rtc path).
+     142d gets BOTH: full concurrency AND strict ordering. Each request
+     carries an index; the worker answers {i, r} (r = the decompressed
+     ArrayBuffer) — or bare {i} when THAT message failed. The engine's
+     resolver map (dzq[i]) hands each reply to its own waiter, and the
+     engine's vanilla queue chain still delivers to the game in request
+     order. A failed message never kills the worker; only 4s of silence
+     (a genuinely hung worker) flips dzdead and self-heals to the inline
+     path (the 142b hang-proof contract, unchanged). */
+  const DZ_SRC = 'self.onmessage=q=>{try{const c=q.data.c,i=q.data.i;new Response(new Blob([c]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer().then(r=>postMessage({i:i,r:r},[r])).catch(()=>{try{postMessage({i:i})}catch(e){}});}catch(e){try{postMessage({i:i})}catch(e2){}}};';
   const dzTmp = path.join(require('os').tmpdir(), 'tar-syntax-dz.js');
   fs.writeFileSync(dzTmp, DZ_SRC);
   try { execFileSync(process.execPath, ['--check', dzTmp], { stdio: 'pipe' }); }
