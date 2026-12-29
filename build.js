@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142h.
+/* Tar Client build pipeline — v0.0.142i.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142h';
+const VERSION = '0.0.142i';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -237,6 +237,29 @@ function patchMain(js) {
     if (m2) { joinerr = true;
       out = out.replace(JOINERR_RX2, function(){ return 'catch(' + m2[1] + '){console.error(' + m2[1] + '),window.__tarJoinErr=' + m2[1] + ',' + m2[2]; }); }
   }
+  /* v0.0.142i: THE REAL JOIN-FAILURE DIALOG CATCH. Since the build-454
+     string-table rotation, the dialog the player actually sees on a failed
+     join — title L(88) "Failed to join server" / subtitle L(283) "Please try
+     again" — is rendered by the ROOM-join catch (GR.join): it catches ANY
+     rejected .joined promise (socket closed, connect deadline, in-protocol
+     refusal re-wrapped as Error(L(283))), never stores window.__tarJoinErr,
+     and therefore never reached the mod's verdict/toast stack. The old
+     JOINERR_RX capture anchors the SYNC matchmake catch (a DIFFERENT dialog:
+     "Failed to find server") — which is why every room-socket join failure
+     since 142c died with no toast at all. Stash the caught value here, right
+     after console.error, so the existing joinerr poller + TarNetLostTail
+     verdicts + route auto-flip revive for the path that actually fails.
+     Shape-anchored on the double string-table default assignment followed by
+     instanceof Error + .message.split (the " - " title/subtitle convention);
+     identifiers and table indices are captured, not assumed. */
+  let grjoin = false;
+  {
+    const grRx = /catch\(([\w$]+)\)\{console\.error\(\1\);let ([\w$]+)=([\w$]+)\((\d+)\),([\w$]+)=\3\((\d+)\);if\(\1 instanceof Error\)\{const ([\w$]+)=\1\.message\.split\(/;
+    const m = out.match(grRx);
+    if (m) { grjoin = true;
+      out = out.replace(grRx, function(){ return 'catch(' + m[1] + '){console.error(' + m[1] + ');window.__tarJoinErr=' + m[1] + ';let ' + m[2] + '=' + m[3] + '(' + m[4] + '),' + m[5] + '=' + m[3] + '(' + m[6] + ');if(' + m[1] + ' instanceof Error){const ' + m[7] + '=' + m[1] + '.message.split('; });
+    }
+  }
   let srv = false;
   { const m = out.match(SRV_RX);
     if (m) { srv = true;
@@ -291,7 +314,7 @@ function patchMain(js) {
       if (wd) out = out.slice(0, ps) + pre2 + out.slice(ps + pre.length);
     }
   }
-  return { out, cams, f3, rm, joinerr, srv, jt, netlost, netrelay, segs, light, wd };
+  return { out, cams, f3, rm, joinerr, grjoin, srv, jt, netlost, netrelay, segs, light, wd };
 }
 
 // -- patchWd: engine bundle (watchdog + net observability + rtc decompressor
@@ -694,6 +717,9 @@ async function main() {
       preferIt(p.rm, name, 'patchMain.rm', 'renderer hook');
       preferIt(p.f3, name, 'patchMain.f3', 'debug overlay');
       requireIt(p.joinerr, name, 'patchMain.joinerr', 'join error capture');
+      /* v0.0.142i: REQUIRED — without this the dialog path stays dark (the
+         142c-142h "no toast" regression). */
+      requireIt(p.grjoin, name, 'patchMain.grjoin', 'room-join dialog capture (the L(88) catch)');
       requireIt(p.srv, name, 'patchMain.srv', 'matchmake route-aware rewrite');
       requireIt(p.jt, name, 'patchMain.jt', 'join token self-heal hook');
       requireIt(p.netlost, name, 'patchMain.netlost', 'PE.onclose stash');
@@ -701,7 +727,7 @@ async function main() {
       preferIt(p.light, name, 'patchMain.light', 'followLight gate (cosmetic — perf fix self-disables)');
       requireIt(p.wd || !text.includes('The game was updated'), name, 'patchMain.wd', 'watchdog interval');
       patched.set(name, p.out);
-      results.push({ name, role, stats: 'cams=' + p.cams + ' f3=' + p.f3 + ' rm=' + p.rm + ' joinerr=' + p.joinerr + ' srv=' + p.srv + ' jt=' + p.jt + ' netlost=' + p.netlost + ' netrelay=' + p.netrelay + ' light=' + p.light + ' segs=' + p.segs + ' wd=' + p.wd });
+      results.push({ name, role, stats: 'cams=' + p.cams + ' f3=' + p.f3 + ' rm=' + p.rm + ' joinerr=' + p.joinerr + ' grjoin=' + p.grjoin + ' srv=' + p.srv + ' jt=' + p.jt + ' netlost=' + p.netlost + ' netrelay=' + p.netrelay + ' light=' + p.light + ' segs=' + p.segs + ' wd=' + p.wd });
     } else if (role === 'engine') {
       const p = patchWd(text, live);
       requireIt(p.wd, name, 'patchWd.wd', 'watchdog interval');
