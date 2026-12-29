@@ -50,7 +50,7 @@
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142j';
+const VERSION = '0.0.142k';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
 /* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
@@ -69,7 +69,13 @@ async function diagPersist(ctx) {
       let d = null;
       try { const c = await caches.default.match(DIAG_URL); if (c) d = await c.json(); } catch (e) {}
       if (!d || typeof d !== 'object' || !Array.isArray(d.relay)) d = { relay: [], traces: [] };
-      if (RELAY_LOG.length >= d.relay.length) d.relay = RELAY_LOG.slice(-12);
+      /* v0.0.142k: FRESHNESS WINS. The old `RELAY_LOG.length >= d.relay.length`
+       * merge kept a LONGER STALE ring forever — the 142j status showed the
+       * dead 22:40 sock.write notes while the 23:11 joins' notes were thrown
+       * away, which read as "no traffic reached the relay". A join isolate's
+       * notes are always the newest truth; only an empty ring defers to the
+       * cache. */
+      if (RELAY_LOG.length) d.relay = RELAY_LOG.slice(-12);
       if (DIAG_TRACES.length) d.traces = DIAG_TRACES.slice(-6);
       d.at = new Date().toISOString();
       await caches.default.put(DIAG_URL, new Response(JSON.stringify(d), { headers: { 'content-type': 'application/json' } }));
@@ -279,6 +285,7 @@ async function relayRoom(url, request, ctx) {
   let up = null; // { kind:'tunnel', sock, writer, reader, wq } | { kind:'fetch', ws }
   const pre = []; // client frames that arrived before any leg answered
   let preBytes = 0;
+  relayNote(ctx, 'session', 'start', Date.now() - t0, url.pathname + url.search);
   const shutUp = () => {
     try { if (up && up.reader) up.reader.cancel(); } catch (e) {}
     try { if (up && up.sock) up.sock.close(); } catch (e2) {}
@@ -312,10 +319,17 @@ async function relayRoom(url, request, ctx) {
     } catch (e) {}
   };
   server.addEventListener('message', (e) => { try { const f = toFrame(e.data); pushUp(f.op, f.bytes); } catch (e2) {} });
-  server.addEventListener('close', () => { if (!dead) { dead = true; shutUp(); } });
-  server.addEventListener('error', () => { if (!dead) { dead = true; shutUp(); } });
+  server.addEventListener('close', () => { if (!dead) { dead = true; relayNote(ctx, 'session', 'client-close', 0, 'client ended the session'); shutUp(); } });
+  server.addEventListener('error', () => { if (!dead) { dead = true; relayNote(ctx, 'session', 'client-error', 0, 'client error event'); shutUp(); } });
 
-  ctx.waitUntil((async () => {
+  /* v0.0.142k: BARE PUMP, NOT waitUntil. The 142j shape ran the legs inside
+   * ctx.waitUntil and the session died with a bare EOF ~0ms after the 101 on
+   * EVERY vantage (sandbox-probed direct AND via the Bunny edge, with and
+   * without frames). The v0.0.94-v0.0.141 relay ran its bridge as a plain
+   * async task with no waitUntil and held sessions for months — whatever the
+   * runtime does to waitUntil sessions at the 101 boundary, that proven shape
+   * is what ships. The 101 still returns instantly (the 142j fix stands). */
+  (async () => {
     /* ---- leg 1: the v0.0.142h raw-TLS tunnel (writer fixed in 142j) ---- */
     try {
       up = await tunnelConnect(url, request);
@@ -384,7 +398,7 @@ async function relayRoom(url, request, ctx) {
     } else {
       tunnelPump(up, server, ctx, 'tunnel-tls', closeClient, () => dead);
     }
-  })().catch(() => {}));
+  })().catch(() => {});
   return new Response(null, { status: 101, webSocket: server });
 }
 
