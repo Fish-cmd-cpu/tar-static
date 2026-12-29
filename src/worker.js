@@ -1,6 +1,6 @@
 /**
 
-* Tar Client v0.0.142f — Cloudflare Worker (Static Assets pipeline).
+* Tar Client v0.0.142g — Cloudflare Worker (Static Assets pipeline).
 
 *
 
@@ -49,7 +49,7 @@
 */
 
 
-const VERSION = '0.0.142f';
+const VERSION = '0.0.142g';
 
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
