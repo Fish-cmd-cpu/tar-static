@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142j.
+/* Tar Client build pipeline — v0.0.142k.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -278,7 +278,12 @@ function patchMain(js) {
       // page-host room socket). Relay is now the default for EVERY state
       // except an EXPLICIT window.__tarDirectJoin===true opt-in (the mod's
       // Direct route).
-      out = out.replace(SRV_RX, function(){ return 'window.__tarMatchmade=(window.__tarMatchmade||[]).concat(Date.now());await fetch((window.__tarDirectJoin===!0?"https://jazzrealm.duckdns.org":"")+"/v1/matchmake/",{method:"POST",mode:"no-cors",credentials:"include",headers:{"content-type":"text/plain"},body:JSON.stringify({mode:' + m[3] + '.gameMode,room:' + m[4] + '.roomId,version:' + m[5] + '.' + m[6] + '.toString()})});' + m[8] + '.emit(' + m[9] + ',(window.__tarDirectJoin===!0?"jazzrealm.duckdns.org":location.hostname),443,!0,' + m[10] + '.gameMode,"jazzrealm");'; }); } }
+      // v0.0.142k: the relay-mode emit hostname is THIS DEPLOYMENT'S OWN HOST
+      // (jazzrealm.imsotuffbro.workers.dev), never location.hostname — the
+      // page itself can be served from the core12.b-cdn.net CDN edge, and the
+      // room socket must not follow it there (the edge hop killed every join
+      // at ~2-12ms in the 142i/142j traces).
+      out = out.replace(SRV_RX, function(){ return 'window.__tarMatchmade=(window.__tarMatchmade||[]).concat(Date.now());await fetch((window.__tarDirectJoin===!0?"https://jazzrealm.duckdns.org":"")+"/v1/matchmake/",{method:"POST",mode:"no-cors",credentials:"include",headers:{"content-type":"text/plain"},body:JSON.stringify({mode:' + m[3] + '.gameMode,room:' + m[4] + '.roomId,version:' + m[5] + '.' + m[6] + '.toString()})});' + m[8] + '.emit(' + m[9] + ',(window.__tarDirectJoin===!0?"jazzrealm.duckdns.org":"jazzrealm.imsotuffbro.workers.dev"),443,!0,' + m[10] + '.gameMode,"jazzrealm");'; }); } }
   let jt = false;
   { const m = out.match(JOIN_TOKEN_RX);
     if (m) { jt = true;
@@ -298,7 +303,10 @@ function patchMain(js) {
       // join verdicts read window.__tarJoinRoute (v0.0.128) but nothing ever
       // wrote it, so every verdict mislabelled itself "route=relay". Read at
       // construction time, i.e. the route THIS dial actually uses.
-      out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin!==!0){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!==location.hostname){U.protocol="wss:";U.port="";U.hostname=location.hostname;u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();window.__tarJoinRoute=window.__tarDirectJoin===!0?"direct":"relay";return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
+      // v0.0.142k: relay mode re-points ANY non-relay-host room socket at
+      // THIS DEPLOYMENT'S OWN HOST (never the page host — the page can be the
+      // CDN edge; see the srv note above). Direct mode stays vanilla.
+      out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin!==!0){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!=="jazzrealm.imsotuffbro.workers.dev"){U.protocol="wss:";U.port="";U.hostname="jazzrealm.imsotuffbro.workers.dev";u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();window.__tarJoinRoute=window.__tarDirectJoin===!0?"direct":"relay";return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
   // update watchdog: poll every 5 min instead of every 30s (anchored on the
   // stable banner text with a windowed regex — rotation-proof).
   let wd = false;
