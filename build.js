@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142f.
+/* Tar Client build pipeline — v0.0.142g.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142f';
+const VERSION = '0.0.142g';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -271,7 +271,11 @@ function patchMain(js) {
       // (EVERY state except an explicit __tarDirectJoin===true) swaps a
       // non-page-host room socket to this deployment's host; explicit direct
       // leaves the vanilla response-named host alone (which IS the origin).
-      out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin!==!0){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!==location.hostname){U.protocol="wss:";U.port="";U.hostname=location.hostname;u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
+      // v0.0.142g: also stash the ROUTE the socket was built with — the mod's
+      // join verdicts read window.__tarJoinRoute (v0.0.128) but nothing ever
+      // wrote it, so every verdict mislabelled itself "route=relay". Read at
+      // construction time, i.e. the route THIS dial actually uses.
+      out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin!==!0){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!==location.hostname){U.protocol="wss:";U.port="";U.hostname=location.hostname;u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();window.__tarJoinRoute=window.__tarDirectJoin===!0?"direct":"relay";return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
   // update watchdog: poll every 5 min instead of every 30s (anchored on the
   // stable banner text with a windowed regex — rotation-proof).
   let wd = false;
