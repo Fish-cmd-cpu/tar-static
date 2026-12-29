@@ -25,34 +25,70 @@
  *     Both legs forward the origin's rejection frames as close code 4500
  *     with a 'tar-relay:' reason prefix so the mod's verdicts can tell a
  *     transport kill from an in-protocol refusal.
+ *   - v0.0.142i: THE DIAGNOSTIC CONTRACT. The relay ring lived in per-isolate
+ *     memory, so a /__jr/status visit usually landed on an isolate that never
+ *     saw the joins (142h's relayLog:[] while joins were dying). The ring AND
+ *     the browser's join traces now persist through caches.default (shared
+ *     across every isolate of the serving colo); the mod posts each failed
+ *     join's evidence to /__jr/trace and /__jr/status returns it as
+ *     out.clientTrace — one status screenshot now carries BOTH sides. Tunnel
+ *     legs time out at 3.5s so a hanging origin dial resolves before the
+ *     game's own 10s connect deadline kills the join silently.
  *   - Mod features (token switcher, HUD, perf gates, self-heal, route-aware
  *     joins) live in the patched bundles + /__jr/mod.js from assets — the
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142h';
+const VERSION = '0.0.142i';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
+
+/* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
+ * — a /play/ upgrade and the /__jr/status visit usually land on DIFFERENT
+ * isolates, so the status saw relayLog:[] while joins were dying. The ring
+ * and the client join traces now ALSO live in caches.default (shared across
+ * every isolate of the serving colo). L1 = in-isolate rings (zero latency),
+ * L2 = the cache (what a status visit reads). Best-effort: any cache failure
+ * just leaves L1 — diagnostics can never break the relay. */
+const DIAG_URL = 'https://tar-diag.invalid/__jr-diag';
+const DIAG_TRACES = [];
+
+async function diagPersist(ctx) {
+  const put = (async () => {
+    try {
+      let d = null;
+      try { const c = await caches.default.match(DIAG_URL); if (c) d = await c.json(); } catch (e) {}
+      if (!d || typeof d !== 'object' || !Array.isArray(d.relay)) d = { relay: [], traces: [] };
+      if (RELAY_LOG.length >= d.relay.length) d.relay = RELAY_LOG.slice(-12);
+      if (DIAG_TRACES.length) d.traces = DIAG_TRACES.slice(-6);
+      d.at = new Date().toISOString();
+      await caches.default.put(DIAG_URL, new Response(JSON.stringify(d), { headers: { 'content-type': 'application/json' } }));
+    } catch (e) {}
+  })();
+  try { if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put; } catch (e) {}
+}
 
 /* v0.0.142h: RELAY DIAGNOSTIC RING. Every /play/ relay attempt lands here
  * (last 12), surfaced through /__jr/status as out.relayLog — the next status
  * screenshot names the leg used (tunnel vs fetch), how long the upstream
- * leg lived, and WHY it died, with no browser-side evidence needed. */
+ * leg lived, and WHY it died, with no browser-side evidence needed.
+ * v0.0.142i: takes ctx and mirrors the ring into the cache-backed store. */
 const RELAY_LOG = [];
-function relayNote(via, outcome, ms, note) {
+function relayNote(ctx, via, outcome, ms, note) {
   try {
     RELAY_LOG.push({ at: new Date().toISOString(), via, outcome, ms, note: String(note || '').slice(0, 160) });
     if (RELAY_LOG.length > 12) RELAY_LOG.shift();
   } catch (e) {}
+  diagPersist(ctx);
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     // v0.0.142a: defensive wrapper — ANY uncaught throw used to surface as a
     // bare Cloudflare 1101 error page (the deployed build threw on every
     // bodied request this way, which read as "The server didn't answer" in
     // the client). Surface the real message + path instead.
     try {
-      return await handle(request, env);
+      return await handle(request, env, ctx);
     } catch (e) {
       return new Response(JSON.stringify({
         tarProxyError: String((e && e.stack) || e).slice(0, 600),
@@ -67,7 +103,7 @@ export default {
   },
 };
 
-async function handle(request, env) {
+async function handle(request, env, ctx) {
   const url = new URL(request.url);
 
   // v0.0.122 behavior kept: the lazy-UI loader resolves chunk specifiers
@@ -79,7 +115,7 @@ async function handle(request, env) {
   }
 
   // the room socket relay (see relayRoom below) — never an asset.
-  if (url.pathname.startsWith('/play/')) return relayRoom(url, request);
+  if (url.pathname.startsWith('/play/')) return relayRoom(url, request, ctx);
 
   // diagnostics: what THIS deployment sees from the origin right now, plus
   // what THIS deployment actually SERVES (v0.0.142b deployed-asset report —
@@ -87,6 +123,10 @@ async function handle(request, env) {
   // died with SyntaxError before mounting anything; one status visit now
   // answers "is the mod actually live?").
   if (url.pathname === '/__jr/status') return statusJson(env);
+
+  /* v0.0.142i: the browser's join trace lands here (see traceIn). Must sit
+   * above the assets fallback like /__jr/status. */
+  if (url.pathname === '/__jr/trace') return traceIn(request, ctx);
 
   // v0.0.142: assets-first with seamless fallback. Under the default
   // routing (no run_worker_first) this handler is only invoked for ASSET
@@ -106,6 +146,31 @@ async function handle(request, env) {
   }
 
   return proxy(url, request);
+}
+
+/* ---- v0.0.142i: the browser's join trace ----
+   One small JSON blob per failed join, posted by the mod (reason, route,
+   dial URL, nw beacons, close codes, __tarNetLost verdicts). Stored in the
+   same cache-backed store as the relay ring; /__jr/status returns the last
+   6 as out.clientTrace. The next status screenshot carries BOTH sides of a
+   failed join with no devtools needed. Never throws at the client. */
+async function traceIn(request, ctx) {
+  if (request.method !== 'POST') return new Response('trace: POST required', { status: 405 });
+  try {
+    const raw = await request.text();
+    if (raw.length > 16384) return new Response('trace: payload too large', { status: 413 });
+    let t = null;
+    try { t = JSON.parse(raw); } catch (e) { return new Response('trace: bad json', { status: 400 }); }
+    if (t && typeof t === 'object' && !Array.isArray(t)) {
+      t.at = new Date().toISOString();
+      DIAG_TRACES.push(t);
+      if (DIAG_TRACES.length > 6) DIAG_TRACES.shift();
+      await diagPersist(ctx);
+    }
+    return new Response(null, { status: 204 });
+  } catch (e) {
+    return new Response('trace: ' + String((e && e.message) || e), { status: 500 });
+  }
 }
 
 /* ---- reverse proxy to the live origin (fallback + all dynamic traffic) ---- */
@@ -180,7 +245,7 @@ async function proxy(url, request) {
    Transport-kill closes carry reason prefix 'tar-relay:' (the mod's verdict
    parser flips routes on it); in-protocol rejections keep the origin's own
    0x0b frame text, forwarded as 4500 exactly like v0.0.94-v0.0.141. */
-async function relayRoom(url, request) {
+async function relayRoom(url, request, ctx) {
   if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket')
     return new Response('relay: websocket upgrade required', { status: 400 });
   if (typeof WebSocketPair === 'undefined')
@@ -192,12 +257,12 @@ async function relayRoom(url, request) {
   try {
     leg1 = await tunnelConnect(url, request);
   } catch (e) {
-    relayNote('tunnel', 'fail', Date.now() - t0, (e && e.message) || e);
+    relayNote(ctx, 'tunnel-tls', 'fail', Date.now() - t0, (e && e.message) || e);
     leg1 = null;
   }
   if (leg1) {
-    relayNote('tunnel', 'up', Date.now() - t0, url.pathname + url.search);
-    return tunnelPipe(leg1, url, request);
+    relayNote(ctx, 'tunnel-tls', 'up', Date.now() - t0, url.pathname + url.search);
+    return tunnelPipe(leg1, url, request, ctx, 'tunnel-tls');
   }
 
   /* ---- leg 2: the fetch-based fallback (v0.0.94-v0.0.141) ---- */
@@ -215,14 +280,14 @@ async function relayRoom(url, request) {
     }
     const r = await fetch(target, { headers: fwdHeaders, redirect: 'manual' });
     if (!r.webSocket) {
-      relayNote('fetch', 'refused', Date.now() - t0, 'HTTP ' + r.status);
+      relayNote(ctx, 'fetch', 'refused', Date.now() - t0, 'HTTP ' + r.status);
       return new Response('relay: origin refused the upgrade', { status: 502 });
     }
     upstream = r.webSocket;
     upstream.accept();
-    relayNote('fetch', 'up', Date.now() - t0, target.slice(0, 120));
+    relayNote(ctx, 'fetch', 'up', Date.now() - t0, target.slice(0, 120));
   } catch (e) {
-    relayNote('fetch', 'fail', Date.now() - t0, (e && e.message) || e);
+    relayNote(ctx, 'fetch', 'fail', Date.now() - t0, (e && e.message) || e);
     return new Response('relay: origin unreachable: ' + (e && e.message || e), { status: 502 });
   }
   server.accept();
@@ -276,8 +341,13 @@ const tunnelTimeout = (p, ms, tag) =>
 async function tunnelConnect(url, request) {
   const { connect } = await import('cloudflare:sockets');
   const sock = connect(UPSTREAM_HOST + ':443', { secureTransport: 'on', allowUntrusted: false });
+  // v0.0.142i: 3.5s — the game's own connect deadline (DOT) is 10s; a leg
+  // that hangs the full old 8s left the browser no time to see ANY answer,
+  // so the join died on the client's watchdog with a generic dialog and
+  // zero diagnostic signal. 3.5s (TLS from CF egress normally <300ms) keeps
+  // both legs inside the window.
   try {
-    await tunnelTimeout(sock.opened, 8000, 'tar-relay: tunnel TLS handshake timed out (8s)');
+    await tunnelTimeout(sock.opened, 3500, 'tar-relay: tunnel TLS handshake timed out (3.5s)');
   } catch (e) {
     try { sock.close(); } catch (e2) {}
     throw e;
@@ -311,7 +381,7 @@ async function tunnelConnect(url, request) {
   let buf = new Uint8Array(0);
   let end = headEnd(buf);
   while (end === -1) {
-    const r = await tunnelTimeout(reader.read(), 8000, 'tar-relay: no upgrade answer from the origin (8s)');
+    const r = await tunnelTimeout(reader.read(), 3500, 'tar-relay: no upgrade answer from the origin (3.5s)');
     if (r.done) throw new Error('tar-relay: origin closed the tunnel before answering the upgrade');
     buf = bytesConcat(buf, r.value);
     if (buf.length > 65536) throw new Error('tar-relay: runaway upgrade answer');
@@ -390,8 +460,10 @@ function wsFrameTry(buf) {
   return { fin, opcode, payload, rest: buf.slice(off + len) };
 }
 
-/* wire the tunnel socket to the browser leg and return the 101 response. */
-function tunnelPipe({ sock, reader, pend }, url) {
+/* wire the tunnel socket to the browser leg and return the 101 response.
+ * v0.0.142i: carries ctx + the leg tag so the down/close notes land in the
+ * cache-backed ring named by the leg that actually carried the socket. */
+function tunnelPipe({ sock, reader, pend }, url, ctx, via) {
   const pair = new WebSocketPair();
   const server = pair[1];
   server.accept();
@@ -404,7 +476,7 @@ function tunnelPipe({ sock, reader, pend }, url) {
     try { server.close(code, reason); } catch (e3) { try { server.close(); } catch (e4) {} }
   };
   const killFromOrigin = (why) => {
-    relayNote('tunnel', 'down', 0, why);
+    relayNote(ctx, via, 'down', 0, why);
     finish(4500, ('tar-relay: ' + why).slice(0, 140));
   };
   // browser -> origin: mask every frame (client role). Serialize writes: the
@@ -447,7 +519,7 @@ function tunnelPipe({ sock, reader, pend }, url) {
             }
             if (lastErr) { code = 4500; reason = lastErr.slice(0, 120); }
             else if (code !== 1000 && !reason) { code = 4500; reason = 'tar-relay: origin closed the tunnel socket (no reason)'; }
-            relayNote('tunnel', 'close', 0, 'code=' + code + ' ' + String(reason).slice(0, 100));
+            relayNote(ctx, via, 'close', 0, 'code=' + code + ' ' + String(reason).slice(0, 100));
             finish(code, reason);
             return;
           }
@@ -510,7 +582,11 @@ async function statusJson(env) {
         // every 5 min now, so tabs catch the newer deploy quickly.
         deployedJrBuild: (idxText.match(/<meta name="jr-build" content="([^"]*)"/) || ['', ''])[1],
         modStatus: modRes.status,
-        modBytes: modText.length,
+        // v0.0.142i: exact BYTE length (the old .length counted UTF-16 code
+        // units and under-reported every build that carries multibyte
+        // comments — the 142h status said 141756 while the asset was
+        // 142241 bytes, which read as a stale deploy for nothing).
+        modBytes: new TextEncoder().encode(modText).length,
         modHealthy: modText.length > 100000 &&
                     modText.indexOf('window.__TAR_MOD') !== -1 &&
                     /\}\s*\)\s*\(\s*\)\s*;?\s*$/.test(modText),
@@ -536,9 +612,21 @@ async function statusJson(env) {
   } catch (e) {
     out.upstreamError = String((e && e.message) || e);
   }
-  // v0.0.142h: the relay diagnostic ring — which leg carried (or killed) the
-  // last /play/ dials, straight from the worker's own mouth.
-  try { out.relayLog = RELAY_LOG.slice(); } catch (e) {}
+  // v0.0.142i: the relay ring + client join traces from the cache-backed
+  // store (cross-isolate truth), falling back to this isolate's rings. A
+  // status visit now sees the notes its own isolate never served.
+  let relayOut = RELAY_LOG.slice();
+  let traceOut = DIAG_TRACES.slice();
+  try {
+    const c = await caches.default.match(DIAG_URL);
+    if (c) {
+      const d = await c.json();
+      if (Array.isArray(d.relay) && d.relay.length >= relayOut.length) relayOut = d.relay.slice(-12);
+      if (Array.isArray(d.traces) && d.traces.length) traceOut = d.traces.slice(-6);
+    }
+  } catch (e) {}
+  out.relayLog = relayOut;
+  out.clientTrace = traceOut;
   return new Response(JSON.stringify(out, null, 2), {
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   });
