@@ -1,6 +1,6 @@
 /**
 
-* Tar Client v0.0.142d — Cloudflare Worker (Static Assets pipeline).
+* Tar Client v0.0.142e — Cloudflare Worker (Static Assets pipeline).
 
 *
 
@@ -49,7 +49,7 @@
 */
 
 
-const VERSION = '0.0.142d';
+const VERSION = '0.0.142e';
 
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
@@ -437,6 +437,20 @@ out.deployed = {
 indexStatus: idxRes.status,
 
 indexHasModTag: idxText.indexOf('/__jr/mod.js') !== -1,
+
+// v0.0.142e: which build the DEPLOYED assets actually are. Compare
+
+// with out.upstream.jrBuild to see rotation lag at a glance — the
+
+// 12-29 "Failed to join server" report was a stale 526 client
+
+// meeting a 528 server until CI caught up (plus the auth DB reset,
+
+// which 142e's mod heals). The game's own update watchdog re-checks
+
+// every 5 min now, so tabs catch the newer deploy quickly.
+
+deployedJrBuild: (idxText.match(/<meta name="jr-build" content="([^"]*)"/) || ['', ''])[1],
 
 modStatus: modRes.status,
 
