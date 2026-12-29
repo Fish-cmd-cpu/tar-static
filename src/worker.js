@@ -25,6 +25,17 @@
  *     Both legs forward the origin's rejection frames as close code 4500
  *     with a 'tar-relay:' reason prefix so the mod's verdicts can tell a
  *     transport kill from an in-protocol refusal.
+ *   - v0.0.142j: TWO 142i KILLERS FIXED. (1) `sock.write is not a function`
+ *     — cloudflare:sockets TCPSocket has no .write(); the tunnel crashed
+ *     ~210ms into EVERY join (relayLog proved it) and the fetch leg ran
+ *     alone. Writes now go through sock.writable.getWriter(). (2) THE RACE —
+ *     the 101 used to come only AFTER a leg dialed (~0.2-0.8s), but the
+ *     client (dials via the core12.b-cdn.net Bunny edge when the page is
+ *     served from there — the 142i trace proves the game page, mod and all
+ *     ran from that host) got its own 101 from Bunny instantly and the net
+ *     worker's socket was killed code=1006 ~3ms after open, before any leg
+ *     existed. relayRoom now accept()s and returns the 101 in the same tick,
+ *     buffers client frames until a leg answers, then bridges both ways.
  *   - v0.0.142i: THE DIAGNOSTIC CONTRACT. The relay ring lived in per-isolate
  *     memory, so a /__jr/status visit usually landed on an isolate that never
  *     saw the joins (142h's relayLog:[] while joins were dying). The ring AND
@@ -39,7 +50,7 @@
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142i';
+const VERSION = '0.0.142j';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
 /* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
@@ -252,81 +263,128 @@ async function relayRoom(url, request, ctx) {
     return new Response('relay: no websocket support in this runtime', { status: 502 });
   const t0 = Date.now();
 
-  /* ---- leg 1: the v0.0.142h tunnel ---- */
-  let leg1 = null;
-  try {
-    leg1 = await tunnelConnect(url, request);
-  } catch (e) {
-    relayNote(ctx, 'tunnel-tls', 'fail', Date.now() - t0, (e && e.message) || e);
-    leg1 = null;
-  }
-  if (leg1) {
-    relayNote(ctx, 'tunnel-tls', 'up', Date.now() - t0, url.pathname + url.search);
-    return tunnelPipe(leg1, url, request, ctx, 'tunnel-tls');
-  }
-
-  /* ---- leg 2: the fetch-based fallback (v0.0.94-v0.0.141) ---- */
-  const target = 'https://' + UPSTREAM_HOST + ':443' + url.pathname + url.search;
+  /* v0.0.142j: ANSWER THE UPGRADE IMMEDIATELY. The 142i shape — dial a leg
+   * first, return the 101 only when it resolves (~0.2-0.8s) — lost every
+   * join that arrived through the Bunny edge: Bunny self-answers the
+   * browser's 101, forwards the upgrade to this worker, and the game's net
+   * worker saw the room socket OPEN then killed code=1006 ~3ms later, while
+   * both legs were still dialing and the join packet had nowhere to go. So:
+   * accept() + 101 in the same tick, BUFFER client frames until a leg is
+   * up, then bridge. The legs race in waitUntil below. */
   const pair = new WebSocketPair();
   const server = pair[1];
-  let upstream;
-  try {
-    // present the SAME identity the registration leg presented (cookie +
-    // user-agent; Origin normalized to the upstream host).
-    const fwdHeaders = { Upgrade: 'websocket', origin: 'https://' + UPSTREAM_HOST };
-    for (const hn of ['cookie', 'user-agent']) {
-      const hv = request.headers.get(hn);
-      if (hv) { try { fwdHeaders[hn] = hv; } catch (e) {} }
-    }
-    const r = await fetch(target, { headers: fwdHeaders, redirect: 'manual' });
-    if (!r.webSocket) {
-      relayNote(ctx, 'fetch', 'refused', Date.now() - t0, 'HTTP ' + r.status);
-      return new Response('relay: origin refused the upgrade', { status: 502 });
-    }
-    upstream = r.webSocket;
-    upstream.accept();
-    relayNote(ctx, 'fetch', 'up', Date.now() - t0, target.slice(0, 120));
-  } catch (e) {
-    relayNote(ctx, 'fetch', 'fail', Date.now() - t0, (e && e.message) || e);
-    return new Response('relay: origin unreachable: ' + (e && e.message || e), { status: 502 });
-  }
   server.accept();
+  let dead = false;
   let lastErr = '';
-  const shut = (from, to) => {
+  let up = null; // { kind:'tunnel', sock, writer, reader, wq } | { kind:'fetch', ws }
+  const pre = []; // client frames that arrived before any leg answered
+  let preBytes = 0;
+  const shutUp = () => {
+    try { if (up && up.reader) up.reader.cancel(); } catch (e) {}
+    try { if (up && up.sock) up.sock.close(); } catch (e2) {}
+    try { if (up && up.ws) up.ws.close(); } catch (e3) {}
+  };
+  const closeClient = (code, reason) => {
+    if (dead) return; dead = true;
+    try { server.close(code, reason); } catch (e) { try { server.close(); } catch (e2) {} }
+    shutUp();
+  };
+  const toFrame = (d) => typeof d === 'string'
+    ? { op: 1, bytes: new TextEncoder().encode(d) }
+    : d instanceof ArrayBuffer
+      ? { op: 2, bytes: new Uint8Array(d) }
+      : { op: 2, bytes: new Uint8Array(d.buffer, d.byteOffset, d.byteLength) };
+  /* client -> origin. Before a leg exists the frames (the join packet!) are
+   * buffered and flushed the instant one answers; afterwards they are
+   * masked client-role and written to the tunnel, or passed to the fetch
+   * leg's own WebSocket. */
+  const pushUp = (op, bytes) => {
+    if (dead) return;
+    if (!up) {
+      preBytes += bytes.length;
+      if (preBytes > 1048576) closeClient(4500, 'tar-relay: client burst before the upstream leg answered');
+      else pre.push({ op, bytes });
+      return;
+    }
     try {
-      from.addEventListener('close', (e) => {
-        try { to.close(e.code, e.reason); } catch (e2) { try { to.close(); } catch (e3) {} }
-      });
-      from.addEventListener('error', () => { try { to.close(); } catch (e2) {} });
+      if (up.kind === 'tunnel') up.wq = up.wq.then(() => up.writer.write(wsFrameEncode(op, bytes, true))).catch(() => {});
+      else up.ws.send(op === 1 ? new TextDecoder().decode(bytes) : bytes);
     } catch (e) {}
   };
-  upstream.addEventListener('message', (e) => {
+  server.addEventListener('message', (e) => { try { const f = toFrame(e.data); pushUp(f.op, f.bytes); } catch (e2) {} });
+  server.addEventListener('close', () => { if (!dead) { dead = true; shutUp(); } });
+  server.addEventListener('error', () => { if (!dead) { dead = true; shutUp(); } });
+
+  ctx.waitUntil((async () => {
+    /* ---- leg 1: the v0.0.142h raw-TLS tunnel (writer fixed in 142j) ---- */
     try {
-      const d = e.data;
-      if (d && typeof d === 'object' && d.byteLength >= 2) {
-        const u = new Uint8Array(d);
-        if (u[0] === 0x0b) {
-          let s = '';
-          for (let i = 1; i < u.length && i < 200; i++) s += String.fromCharCode(u[i]);
-          lastErr = s; // the server's own words, e.g. 'You aren't logged in: ...'
+      up = await tunnelConnect(url, request);
+      up.kind = 'tunnel'; up.wq = Promise.resolve();
+      relayNote(ctx, 'tunnel-tls', 'up', Date.now() - t0, url.pathname + url.search);
+    } catch (e) {
+      relayNote(ctx, 'tunnel-tls', 'fail', Date.now() - t0, (e && e.message) || e);
+      up = null;
+      /* ---- leg 2: the fetch-based fallback (v0.0.94-v0.0.141) ---- */
+      try {
+        const target = 'https://' + UPSTREAM_HOST + ':443' + url.pathname + url.search;
+        // present the SAME identity the registration leg presented (cookie +
+        // user-agent; Origin normalized to the upstream host).
+        const fwdHeaders = { Upgrade: 'websocket', origin: 'https://' + UPSTREAM_HOST };
+        for (const hn of ['cookie', 'user-agent']) {
+          const hv = request.headers.get(hn);
+          if (hv) { try { fwdHeaders[hn] = hv; } catch (e3) {} }
         }
+        const r = await tunnelTimeout(fetch(target, { headers: fwdHeaders, redirect: 'manual' }), 3500, 'tar-relay: fetch leg timed out (3.5s)');
+        if (r.webSocket) {
+          const uw = r.webSocket;
+          uw.accept();
+          up = { kind: 'fetch', ws: uw };
+          relayNote(ctx, 'fetch', 'up', Date.now() - t0, target.slice(0, 120));
+        } else {
+          relayNote(ctx, 'fetch', 'refused', Date.now() - t0, 'HTTP ' + r.status);
+        }
+      } catch (e2) {
+        relayNote(ctx, 'fetch', 'fail', Date.now() - t0, (e2 && e2.message) || e2);
       }
-    } catch (e3) {}
-    try { server.send(e.data); } catch (e2) {}
-  });
-  const relayWhy = () =>
-    (lastErr || 'tar-relay: origin dropped the relayed socket without a message (CF-egress kill survives the fetch leg)').slice(0, 120);
-  upstream.addEventListener('close', (e) => {
-    let code = e.code, reason = e.reason || '';
-    if (lastErr) { code = 4500; reason = lastErr.slice(0, 120); }
-    else if (code !== 1000 && !reason) { code = 4500; reason = relayWhy(); }
-    try { server.close(code, reason); } catch (e2) { try { server.close(); } catch (e3) {} }
-  });
-  upstream.addEventListener('error', () => {
-    try { server.close(4500, relayWhy()); } catch (e2) {}
-  });
-  server.addEventListener('message', (e) => { try { upstream.send(e.data); } catch (e2) {} });
-  shut(server, upstream);
+    }
+    if (dead) { shutUp(); return; }
+    if (!up) { closeClient(4500, 'tar-relay: both upstream legs failed (tunnel + fetch) — see relayLog in /__jr/status'); return; }
+    // flush what the client sent before the leg answered — the join packet
+    // is sent immediately after the browser's 101, i.e. BEFORE now.
+    const frames = pre.splice(0, pre.length);
+    for (const f of frames) pushUp(f.op, f.bytes);
+    if (up.kind === 'fetch') {
+      up.ws.addEventListener('message', (e) => {
+        try {
+          const d = e.data;
+          if (d && typeof d === 'object' && d.byteLength >= 2) {
+            const u = new Uint8Array(d);
+            if (u[0] === 0x0b) {
+              let s = '';
+              for (let i = 1; i < u.length && i < 200; i++) s += String.fromCharCode(u[i]);
+              lastErr = s; // the server's own words, e.g. 'You aren't logged in: ...'
+            }
+          }
+          try { server.send(d); } catch (e2) {}
+        } catch (e3) {}
+      });
+      const relayWhy = () =>
+        (lastErr || 'tar-relay: origin dropped the relayed socket without a message (CF-egress kill survives the fetch leg)').slice(0, 120);
+      up.ws.addEventListener('close', (e) => {
+        let code = e.code, reason = e.reason || '';
+        if (lastErr) { code = 4500; reason = lastErr.slice(0, 120); }
+        else if (code !== 1000 && !reason) { code = 4500; reason = relayWhy(); }
+        relayNote(ctx, 'fetch', 'close', 0, 'code=' + code + ' ' + String(reason).slice(0, 100));
+        closeClient(code, reason);
+      });
+      up.ws.addEventListener('error', () => {
+        relayNote(ctx, 'fetch', 'down', 0, relayWhy());
+        closeClient(4500, relayWhy());
+      });
+    } else {
+      tunnelPump(up, server, ctx, 'tunnel-tls', closeClient, () => dead);
+    }
+  })().catch(() => {}));
   return new Response(null, { status: 101, webSocket: server });
 }
 
@@ -335,9 +393,10 @@ const tunnelTimeout = (p, ms, tag) =>
   Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(tag)), ms))]);
 
 /* open the raw TLS socket to the origin and perform the upgrade by hand.
-   Resolves { sock, reader, pend } where pend is any bytes that arrived past
-   the 101 header (the first frames, usually none). Throws (with the status
-   line) on any non-101 answer so the caller falls back to the fetch leg. */
+   Resolves { sock, writer, reader, pend } where pend is any bytes that
+   arrived past the 101 header (the first frames, usually none). Throws
+   (with the status line) on any non-101 answer so the caller falls back to
+   the fetch leg. */
 async function tunnelConnect(url, request) {
   const { connect } = await import('cloudflare:sockets');
   const sock = connect(UPSTREAM_HOST + ':443', { secureTransport: 'on', allowUntrusted: false });
@@ -375,7 +434,14 @@ async function tunnelConnect(url, request) {
     if (val) lines.push(hn.replace(/(^|-)([a-z])/g, (m, a, b) => a + b.toUpperCase()) + ': ' + val);
   }
   const head = lines.join('\r\n') + '\r\n\r\n';
-  await sock.write(new TextEncoder().encode(head));
+  /* v0.0.142j: THE 142i CRASH — 'sock.write is not a function', three call
+     sites (this upgrade write, the client-frame write and the pong in the
+     pump). cloudflare:sockets TCPSocket has NO .write(); writes go through
+     the Writers API — sock.writable.getWriter() — and ONE writer is held
+     for the whole socket life (getWriter also serializes concurrent
+     writes, which the pump relied on). */
+  const writer = sock.writable.getWriter();
+  await writer.write(new TextEncoder().encode(head));
   // read the handshake answer
   const reader = sock.readable.getReader();
   let buf = new Uint8Array(0);
@@ -392,7 +458,7 @@ async function tunnelConnect(url, request) {
     try { sock.close(); } catch (e) {}
     throw new Error('tar-relay: tunnel upgrade answered ' + statusLine.slice(0, 120));
   }
-  return { sock, reader, pend: buf.slice(end + 4) };
+  return { sock, writer, reader, pend: buf.slice(end + 4) };
 }
 
 function headEnd(buf) {
@@ -460,40 +526,14 @@ function wsFrameTry(buf) {
   return { fin, opcode, payload, rest: buf.slice(off + len) };
 }
 
-/* wire the tunnel socket to the browser leg and return the 101 response.
- * v0.0.142i: carries ctx + the leg tag so the down/close notes land in the
- * cache-backed ring named by the leg that actually carried the socket. */
-function tunnelPipe({ sock, reader, pend }, url, ctx, via) {
-  const pair = new WebSocketPair();
-  const server = pair[1];
-  server.accept();
+/* origin -> browser over the raw tunnel: parse frames off the stream and
+ * forward through the pair that relayRoom ALREADY answered (v0.0.142j — the
+ * 101 + accept happen in relayRoom before any leg dials, so this is only
+ * the origin-side half of the bridge). Client -> origin frames are NOT
+ * handled here: relayRoom's pushUp owns that direction through the shared
+ * writer (client-role masking, serialized by the stream). */
+function tunnelPump({ sock, writer, reader, pend }, server, ctx, via, closeClient, isDead) {
   let lastErr = '';
-  let closed = false;
-  const finish = (code, reason) => {
-    if (closed) return; closed = true;
-    try { reader.cancel(); } catch (e) {}
-    try { sock.close(); } catch (e2) {}
-    try { server.close(code, reason); } catch (e3) { try { server.close(); } catch (e4) {} }
-  };
-  const killFromOrigin = (why) => {
-    relayNote(ctx, via, 'down', 0, why);
-    finish(4500, ('tar-relay: ' + why).slice(0, 140));
-  };
-  // browser -> origin: mask every frame (client role). Serialize writes: the
-  // await inside the handler can interleave two messages' header+payload.
-  let wq = Promise.resolve();
-  server.addEventListener('message', (e) => {
-    wq = wq.then(() => {
-      let opcode, bytes;
-      if (typeof e.data === 'string') { opcode = 1; bytes = new TextEncoder().encode(e.data); }
-      else if (e.data instanceof ArrayBuffer) { opcode = 2; bytes = new Uint8Array(e.data); }
-      else { opcode = 2; bytes = new Uint8Array(e.data.buffer, e.data.byteOffset, e.data.byteLength); }
-      return sock.write(wsFrameEncode(opcode, bytes, true));
-    }).catch(() => {});
-  });
-  server.addEventListener('close', () => { if (!closed) { closed = true; try { reader.cancel(); } catch (e) {} try { sock.close(); } catch (e2) {} } });
-  server.addEventListener('error', () => { if (!closed) { closed = true; try { reader.cancel(); } catch (e) {} try { sock.close(); } catch (e2) {} } });
-  // origin -> browser: parse frames off the stream.
   (async () => {
     let buf = pend && pend.length ? pend : new Uint8Array(0);
     let frag = null; // { opcode, parts: [] } while a fragmented message is open
@@ -520,10 +560,10 @@ function tunnelPipe({ sock, reader, pend }, url, ctx, via) {
             if (lastErr) { code = 4500; reason = lastErr.slice(0, 120); }
             else if (code !== 1000 && !reason) { code = 4500; reason = 'tar-relay: origin closed the tunnel socket (no reason)'; }
             relayNote(ctx, via, 'close', 0, 'code=' + code + ' ' + String(reason).slice(0, 100));
-            finish(code, reason);
+            closeClient(code, reason);
             return;
           }
-          if (f.opcode === 9) { wq = wq.then(() => sock.write(wsFrameEncode(10, f.payload, true))).catch(() => {}); continue; }
+          if (f.opcode === 9) { try { writer.write(wsFrameEncode(10, f.payload, true)).catch(() => {}); } catch (e) {} continue; }
           if (f.opcode === 10) continue;
           if (f.opcode === 0 || f.opcode === 1 || f.opcode === 2) {
             if (frag || !f.fin) {
@@ -541,15 +581,24 @@ function tunnelPipe({ sock, reader, pend }, url, ctx, via) {
           }
         }
         const r = await reader.read();
-        if (r.done) { killFromOrigin('origin EOF on the tunnel with no close frame'); return; }
+        if (r.done) {
+          if (!isDead()) relayNote(ctx, via, 'down', 0, 'origin EOF on the tunnel with no close frame');
+          closeClient(4500, 'tar-relay: origin EOF on the tunnel with no close frame');
+          return;
+        }
         buf = bytesConcat(buf, r.value);
-        if (buf.length > 33554432) { killFromOrigin('runaway frame buffer (32MB)'); return; }
+        if (buf.length > 33554432) {
+          relayNote(ctx, via, 'down', 0, 'runaway frame buffer (32MB)');
+          closeClient(4500, 'tar-relay: runaway frame buffer (32MB)');
+          return;
+        }
       }
     } catch (e) {
-      killFromOrigin('tunnel read error: ' + String((e && e.message) || e).slice(0, 90));
+      const why = 'tunnel read error: ' + String((e && e.message) || e).slice(0, 90);
+      if (!isDead()) relayNote(ctx, via, 'down', 0, why);
+      closeClient(4500, 'tar-relay: ' + why);
     }
   })();
-  return new Response(null, { status: 101, webSocket: server });
 }
 function bytesConcatN(parts) {
   let n = 0; for (const p of parts) n += p.length;
