@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142d';
+const VERSION = '0.0.142e';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -231,7 +231,7 @@ function patchMain(js) {
       // non-page-host room socket to this deployment's host; explicit direct
       // leaves the vanilla response-named host alone (which IS the origin).
       out = out.replace(NETRELAY_RX, function(){ return 'net.socket((function(u){try{if(window.__tarDirectJoin!==!0){const U=new URL(u,location.href);if((U.protocol==="ws:"||U.protocol==="wss:")&&U.pathname.indexOf("/play/")===0&&U.hostname!==location.hostname){U.protocol="wss:";U.port="";U.hostname=location.hostname;u=U.toString();}}}catch(e){}window.__tarJoinAt=Date.now();return u})(' + m[1] + '),new URL(' + m[2] + ',location.href),' + m[3] + ')'; }); } }
-  // update watchdog: poll hourly instead of every 30s (anchored on the
+  // update watchdog: poll every 5 min instead of every 30s (anchored on the
   // stable banner text with a windowed regex — rotation-proof).
   let wd = false;
   {
@@ -241,7 +241,7 @@ function patchMain(js) {
       const pre = out.slice(ps, bi + 3000);
       const pre2 = pre
         .replace(/setInterval\(\(\)=>\{([\w$]+)\(\);\},[\w$]+\)/,
-          'setInterval(()=>{$1();},36e5)');
+          'setInterval(()=>{$1();},3e5)');
       wd = pre2 !== pre;
       if (wd) out = out.slice(0, ps) + pre2 + out.slice(ps + pre.length);
     }
@@ -330,19 +330,25 @@ function patchWd(js) {
       }
     }
   }
-  // update watchdog: poll hourly instead of every 30s. Two locators:
+  // update watchdog: poll every 5 min instead of every 30s. Two locators:
   //   (a) v0.0.142c — the 454+ checker (the banner string is GONE from the
   //       bundles): `async function X(){if(A||document.hidden)return;const B=await
   //       fetch("/",{cache:"no-store"})...` — capture the checker fn name and
   //       rewrite ITS setInterval (verified unique in the 454 engine).
   //   (b) legacy banner window (411-445): the old ±800/3000 slice around
   //       'The game was updated'.
+  //   v0.0.142e: hourly (3e5) left players stranded on a STALE deployed
+  //   build for up to an hour after each rotation + CI deploy — a stale
+  //   client meeting the rotated server fails the join in-protocol and
+  //   reads as "Failed to join server" (the 12-29 report: deployed 526 vs
+  //   server 528 after the IP migration). 5 min bounds that window at 12
+  //   cheap no-store fetches per hour.
   {
     const cm = out.match(/async function ([\w$]+)\(\)\{if\([\w$]+\|\|document\.hidden\)return;const [\w$]+=await fetch\("\/",\{cache:"no-store"\}\)/);
     if (cm) {
       const ivm = out.match(new RegExp('setInterval\\(\\(\\)=>\\{' + cm[1] + '\\(\\);\\},([\\w$]+)\\)'));
       if (ivm) {
-        out = out.split(ivm[0]).join('setInterval(()=>{' + cm[1] + '();},36e5)');
+        out = out.split(ivm[0]).join('setInterval(()=>{' + cm[1] + '();},3e5)');
         wd = true;
       }
     }
@@ -353,7 +359,7 @@ function patchWd(js) {
       const ps = Math.max(0, bi - 800);
       const pre = out.slice(ps, bi + 3000);
       const pre2 = pre.replace(/setInterval\(\(\)=>\{([\w$]+)\(\);\},[\w$]+\)/,
-        'setInterval(()=>{$1();},36e5)');
+        'setInterval(()=>{$1();},3e5)');
       wd = pre2 !== pre;
       if (wd) out = out.slice(0, ps) + pre2 + out.slice(ps + pre.length);
     }
