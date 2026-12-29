@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142g.
+/* Tar Client build pipeline — v0.0.142h.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142g';
+const VERSION = '0.0.142h';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
@@ -75,7 +75,7 @@ const sha256b64 = t => crypto.createHash('sha256').update(t, 'utf8').digest('bas
  * sha-256 (real TLS handshake, SNI = the hostname, connect = the resolved
  * IP) once per build and re-points both values (see patchWd). Never
  * hard-fails: a failed resolution keeps the upstream values, and the net
- * worker's TarDial direct-dial fallback (v0.0.142f) still carries joins. */
+ * worker's /play/ tunnel relay (v0.0.142h) still carries joins. */
 async function resolveOriginEndpoint() {
   const out = { ip: null, port: 443, fp: null, err: '' };
   const dns = require('dns').promises;
@@ -295,7 +295,7 @@ function patchMain(js) {
 }
 
 // -- patchWd: engine bundle (watchdog + net observability + rtc decompressor
-//    + v0.0.142f live endpoint re-point + net-worker beacon tap) --
+//    + v0.0.142h ws-link force + live endpoint re-point + beacon tap) --
 function patchWd(js, live) {
   let wd = false, nl = false, nlhl = false, out = js;
 
@@ -335,12 +335,22 @@ function patchWd(js, live) {
       return recv + '.onmessage=' + v + '=>{try{if(' + v + '&&' + v + '.data&&' + v + '.data.t==="tar"){(self.__tarNwEv=self.__tarNwEv||[]).push(Object.assign({ws:Date.now()},' + v + '.data||{}));if(self.__tarNwEv.length>40)self.__tarNwEv.shift();}}catch(e){}this.take(' + v + '.data)}';
     });
   }
-  // hidden-link transport tag (vanilla gate kept; stash which one wins)
+  // v0.0.142h: FORCE THE WS LINK (was: vanilla gate kept + transport tag).
+  // The rtc hidden link (nX1) dials the bundle-baked ice-lite candidate
+  // at:[{ip,port}] over UDP DTLS. Live 12-30 probes: the endpoint answers
+  // NO STUN on the new origin (the UDP room is dead post-migration) and
+  // upstream STILL bakes the dead pre-migration ip (5.231.116.20, verified
+  // against the pristine 529 bundle) — so every rtc link dies for everyone,
+  // and upstream players ride the ws path. Forcing the gate to !1 makes the
+  // ws link the carrier on every build; the dial target then comes from the
+  // matchmake rsp hostname, which the mod controls per route (relay -> this
+  // deployment's /play/ tunnel, direct -> the origin). The transport tag is
+  // kept (it now always reports 'ws') so the beacon shape stays stable.
   {
     const hlr = /const ([\w$]+)=this\.link=!([\w$]+)&&([\w$]+)\(this\.url\)\?new ([\w$]+)\(this\.url\):null;(?!try\{self\.__tarNetPath)/;
     { const m = out.match(hlr);
       if (m) {
-        out = out.replace(hlr, function(){ return m[0] + 'try{self.__tarNetPath=' + m[1] + '?"rtc":"ws"}catch(e){}'; });
+        out = out.replace(hlr, function(){ return 'const ' + m[1] + '=this.link=!1&&' + m[3] + '(this.url)?new ' + m[4] + '(this.url):null;try{self.__tarNetPath=' + m[1] + '?"rtc":"ws"}catch(e){}'; });
         nlhl = true;
       }
     }
@@ -475,19 +485,23 @@ function patchNetWorker(js) {
     return false;
   };
   // nw-boot: right after the leading classic-worker IIFE opener.
-  // v0.0.142f: TarDial rides the boot beacon — the net worker's ws fallback
-  // (post-rtc-failure, or the direct route) dialled the PAGE HOST, i.e. this
-  // deployment's /play/ relay — which the migrated origin now kills for
-  // Cloudflare egress (upgrade accepted, then silent drop; probed live on
-  // 528 with a valid token). Rewrite the dial to the REAL origin, exactly
-  // like a player on the real site dials: browser IP to browser IP. The
-  // guard keeps direct-route/real-site dials untouched.
-  repStr('(function(){', '(function(){try{self.TarDial=function(u){try{var U=new URL(u);if(U.protocol==="wss:"&&U.pathname.indexOf("/play/")===0&&U.hostname===self.location.hostname&&self.location.hostname!=="jazzrealm.duckdns.org"){U.hostname="jazzrealm.duckdns.org";U.port="";u=U.toString();}}catch(e){}return u;};self.postMessage({t:"tar",ev:"nw-boot"})}catch(e){};');
+  // v0.0.142h: TarDial is now an IDENTITY stub. The 142f rewrite re-pointed
+  // every page-host /play/ dial to the origin INSIDE the net worker — a
+  // bundle-level dial swap the mod can neither see nor undo, which silently
+  // amputated the relay route (the 142e/142g "joined nothing" reports) —
+  // and live probes 12-30 proved the direct origin dial is exactly the dead
+  // path for the mirror's user (their network cannot reach the origin at
+  // all: v0.0.94 verdict, re-confirmed by 142g's two 140-181ms dial
+  // failures). The dial target now comes from the matchmake rsp hostname
+  // alone: relay route -> this deployment's /play/ tunnel, direct route ->
+  // the origin. The nw-dial beacon names the URL actually dialled.
+  repStr('(function(){', '(function(){try{self.TarDial=function(u){return u;};self.postMessage({t:"tar",ev:"nw-boot"})}catch(e){};');
   // nw-dial: the ternary-else WebSocket dial (generations differ only in the
-  // identifier). Direct postMessage keeps it rotation-proof. v0.0.142f: the
-  // dial goes through TarDial (page-host /play/ -> origin) when present.
+  // identifier). Direct postMessage keeps it rotation-proof. v0.0.142h: the
+  // dial is the rsp-named URL, verbatim (TarDial stays as an identity stub
+  // so any surviving reference stays harmless).
   repRx(/(\}|:)\s*new WebSocket\(([\w$]+)\.url\)/g, (m, br, u) =>
-    br + '(self.postMessage({t:"tar",ev:"nw-dial",url:String(' + u + '.url).slice(0,90)}),self.__tarDialAt=Date.now(),new WebSocket(self.TarDial?self.TarDial(' + u + '.url):(' + u + '.url)))');
+    br + '(self.postMessage({t:"tar",ev:"nw-dial",url:String(' + u + '.url).slice(0,90)}),self.__tarDialAt=Date.now(),new WebSocket(' + u + '.url))');
   // nw-open / nw-error: the handler shapes are identical in every generation.
   repRx(/\bonopen=\(\)=>\{([\w$]+)\.send\(([\w$]+)\.join\),[\w$]+\(\{t:"open"\}\);\}/g, (m, s, j) =>
     'onopen=()=>{' + s + '.send(' + j + '.join),self.postMessage({t:"open"}),self.postMessage({t:"tar",ev:"nw-open",ms:Date.now()-(self.__tarDialAt||Date.now())});}');
@@ -692,13 +706,13 @@ async function main() {
       const p = patchWd(text, live);
       requireIt(p.wd, name, 'patchWd.wd', 'watchdog interval');
       requireIt(p.nl, name, 'patchWd.nl', 'q5O.lost stash');
-      requireIt(p.nlhl, name, 'patchWd.nlhl', 'hidden-link transport tag');
+      requireIt(p.nlhl, name, 'patchWd.nlhl', 'ws-link force (+transport tag)');
       requireIt(p.dz, name, 'patchWd.dz', 'rtc decompressor chain');
       requireIt(p.n2, name, 'patchWd.n2', 'take() parse stash');
       /* v0.0.142f: SOFT — a missed re-point (live DNS/TLS failure or an
-         upstream literal reshape) keeps the upstream values and joins still
-         work through the net worker's TarDial direct-dial fallback; a hard
-         abort here would take the whole deploy down over a diagnostic. */
+         upstream literal reshape) keeps the upstream values; v0.0.142h: the
+         rtc path is force-disabled anyway (the ws link is the carrier), so
+         this is a diagnostic only. */
       preferIt(p.repoint >= 1, name, 'patchWd.repoint', 'hits=' + p.repoint + ' (live ip/cert re-point' + (live && live.err ? '; resolution: ' + live.err.trim() : '') + ')');
       preferIt(p.nwtap, name, 'patchWd.nwtap', 'net-worker beacon tap');
       patched.set(name, p.out);
