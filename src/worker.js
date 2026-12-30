@@ -74,12 +74,36 @@
  *     request.clone() (independent body), both registration legs report
  *     their own outcome, and matchmake notes get a dedicated 8-slot ring
  *     (out.matchmakeLog) that session retries can never evict.
+ *   - v0.0.142p: THE 4102 KILLER FOUND — BINARY FRAMES DIED AS EMPTY
+ *     PAYLOADS. The live matrix (scripts/matrix142p.mjs, guest tokens, the
+ *     game's own [17,11]-challenge/[17,12]-answer port from the 544 net
+ *     chunk) proved the join DID reach the origin through the tunnel
+ *     (0x0a 'joined' came back, the room streamed) but every client
+ *     BINARY frame arrived as a VALID ZERO-LENGTH frame: workerd delivers
+ *     pair-end binary messages as a BLOB (binaryType defaults to 'blob'),
+ *     and toFrame() read d.buffer/d.byteOffset/d.byteLength — ALL undefined
+ *     on a Blob — which V8 coerces to new Uint8Array(0). So the origin
+ *     processed the join, sent its [17,11] challenges (10 in 9.3s, ~5x
+ *     slower than the direct leg's 96-in-20s), got empty frames back for
+ *     every answer, and closed 4102 'no answer' ~9s in — with chat and
+ *     movement frames ALSO empty (matches every symptom since 142m: chat
+ *     visible downstream, sends ignored, no player admission). The old
+ *     fetch relay survived only because it passed e.data straight to
+ *     send() (Blob passthrough); the tunnel leg's manual re-encode broke
+ *     it. Fix: server.binaryType = 'arraybuffer' on the pair end (+ a
+ *     defensive Blob->arrayBuffer fallback in the message handler, in
+ *     case any runtime path still hands over Blobs). Local workerd matrix
+ *     (scripts/local4102): uncompressed AND permessage-deflate-compressed
+ *     binary answers now land byte-exact at the origin; the live matrix
+ *     through the DEPLOYED 142o worker reproduced the empty-frame death
+ *     on both workers.dev and the Bunny edge, direct-origin control legs
+ *     stayed stable 20s+.
  *   - Mod features (token switcher, HUD, perf gates, self-heal, route-aware
  *     joins) live in the patched bundles + /__jr/mod.js from assets — the
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142o';
+const VERSION = '0.0.142p';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
 /* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
@@ -339,6 +363,13 @@ async function relayRoom(url, request, ctx) {
   const client = pair[0]; // returned to the runtime — bridged to the network
   const server = pair[1]; // accepted + listened on — the worker's handler end
   server.accept();
+  /* v0.0.142p: THE 4102 KILLER. Without this, workerd delivers every
+   * client->origin BINARY frame as a Blob; toFrame() coerced it to a
+   * ZERO-length Uint8Array and the origin received empty frames for the
+   * [17,12] challenge answers, chat and movement — close 4102 'no answer'
+   * ~9s in on every joined session. Text frames (the join) always passed,
+   * which is why the room streamed and the player never came alive. */
+  try { server.binaryType = 'arraybuffer'; } catch (e) {}
   let dead = false;
   let lastErr = '';
   let up = null; // { kind:'tunnel', sock, writer, reader, wq } | { kind:'fetch', ws }
@@ -377,7 +408,24 @@ async function relayRoom(url, request, ctx) {
       else up.ws.send(op === 1 ? new TextDecoder().decode(bytes) : bytes);
     } catch (e) {}
   };
-  server.addEventListener('message', (e) => { try { const f = toFrame(e.data); pushUp(f.op, f.bytes); } catch (e2) {} });
+  /* v0.0.142p: Blob-safe message path. With binaryType = 'arraybuffer'
+   * above, e.data is a string or ArrayBuffer. If any runtime path still
+   * hands over a Blob, decode it asynchronously through a serialized queue
+   * so frame order survives (the join is text and never hits this; binary
+   * payloads do). */
+  let blobQ = Promise.resolve();
+  server.addEventListener('message', (e) => {
+    try {
+      const d = e.data;
+      if (d && typeof d === 'object' && !(d instanceof ArrayBuffer) && typeof d.arrayBuffer === 'function' && typeof d.size === 'number') {
+        blobQ = blobQ.then(() => d.arrayBuffer()).then((ab) => {
+          try { const f = toFrame(ab); pushUp(f.op, f.bytes); } catch (e4) {}
+        }).catch(() => {});
+        return;
+      }
+      const f = toFrame(d); pushUp(f.op, f.bytes);
+    } catch (e2) {}
+  });
   server.addEventListener('close', () => { if (!dead) { dead = true; relayNote(ctx, 'session', 'client-close', 0, 'client ended the session'); shutUp(); } });
   server.addEventListener('error', () => { if (!dead) { dead = true; relayNote(ctx, 'session', 'client-error', 0, 'client error event'); shutUp(); } });
 
