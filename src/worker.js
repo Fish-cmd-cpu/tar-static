@@ -50,7 +50,7 @@
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142l';
+const VERSION = '0.0.142m';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
 /* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
@@ -410,7 +410,29 @@ async function relayRoom(url, request, ctx) {
       tunnelPump(up, server, ctx, 'tunnel-tls', closeClient, () => dead);
     }
   })().catch(() => {});
-  return new Response(null, { status: 101, webSocket: client });
+  /* v0.0.142m: PERMESSAGE-DEFLATE CONTEXT FIX — the second real-browser join
+   * killer, found by joining the real headless game through the local relay.
+   * The runtime auto-negotiates permessage-deflate whenever the browser
+   * offers it, but it compresses EVERY server.send() as an independent
+   * deflate stream while ADVERTISING context takeover ON — illegal per RFC
+   * 7692. Local workerd matrix (deflate_takeover_test.py): with the default
+   * negotiation, msg 0 inflates and msg 1 dies ('invalid stored block
+   * lengths') with a takeover-ON inflater, and takeover-ON client echoes
+   * decode 0/4. That is EXACTLY the headless game's relay death: the join
+   * reached the origin (it answered 4102 'no answer' — a joined-but-silent
+   * close, not an idle EOF), the first room frames decoded, and the rest
+   * turned to garbage so the engine never answered the challenge. The
+   * direct route joins and plays for minutes, so the relay leg was the only
+   * defect left. Fix: advertise the parameters that make the runtime's
+   * behavior legal — BOTH contexts reset per message. Local matrix:
+   * 4/4 server messages + 4/4 client echoes decode. Clients that offer no
+   * extensions never see the header (the runtime omits it; probe-verified)
+   * and keep the raw path. Custom Response headers pass to the 101
+   * verbatim, replacing the auto-negotiation (probe-verified). */
+  const respInit = { status: 101, webSocket: client };
+  if ((request.headers.get('sec-websocket-extensions') || '').toLowerCase().includes('permessage-deflate'))
+    respInit.headers = { 'sec-websocket-extensions': 'permessage-deflate; client_no_context_takeover; server_no_context_takeover' };
+  return new Response(null, respInit);
 }
 
 /* ---- v0.0.142h tunnel plumbing ---- */
