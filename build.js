@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Tar Client build pipeline — v0.0.142m.
+/* Tar Client build pipeline — v0.0.142o.
  *
  * Downloads the live game client from https://jazzrealm.duckdns.org, applies
  * EVERY Tar Client bundle patch at build time (the exact same patch pipeline
@@ -31,7 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const VERSION = '0.0.142i';
+const VERSION = '0.0.142o';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 const UPSTREAM = 'https://' + UPSTREAM_HOST;
 const UA = 'TarClient-Build/' + VERSION;
