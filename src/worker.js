@@ -50,7 +50,7 @@
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142k';
+const VERSION = '0.0.142l';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
 /* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
@@ -277,8 +277,19 @@ async function relayRoom(url, request, ctx) {
    * both legs were still dialing and the join packet had nowhere to go. So:
    * accept() + 101 in the same tick, BUFFER client frames until a leg is
    * up, then bridge. The legs race in waitUntil below. */
+  /* v0.0.142l: THE PAIR ENDS WERE REVERSED SINCE 142h — THE ACTUAL JOIN
+   * KILLER. The documented contract (developers.cloudflare.com/workers/
+ * runtime-apis/websockets): accept() the SERVER end (pair[1]) and return
+   * the CLIENT end (pair[0]) in the 101 — the runtime bridges the incoming
+   * network connection to the RETURNED end. Returning the accepted server
+   * end bridged the network to the object we listen on and stranded the
+   * real client end: the session died with a bare EOF ~0ms after the 101 on
+   * EVERY vantage (the 142j/142k sandbox probes, the ~2-12ms 1006 kills in
+   * the 142i/142j/142k traces), while the tunnel legs ran on to their
+   * 10s-deadline 'origin EOF' notes. The tunnel/writer/buffer work stands. */
   const pair = new WebSocketPair();
-  const server = pair[1];
+  const client = pair[0]; // returned to the runtime — bridged to the network
+  const server = pair[1]; // accepted + listened on — the worker's handler end
   server.accept();
   let dead = false;
   let lastErr = '';
@@ -399,7 +410,7 @@ async function relayRoom(url, request, ctx) {
       tunnelPump(up, server, ctx, 'tunnel-tls', closeClient, () => dead);
     }
   })().catch(() => {});
-  return new Response(null, { status: 101, webSocket: server });
+  return new Response(null, { status: 101, webSocket: client });
 }
 
 /* ---- v0.0.142h tunnel plumbing ---- */
