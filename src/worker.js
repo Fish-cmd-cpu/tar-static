@@ -45,12 +45,25 @@
  *     out.clientTrace — one status screenshot now carries BOTH sides. Tunnel
  *     legs time out at 3.5s so a hanging origin dial resolves before the
  *     game's own 10s connect deadline kills the join silently.
+ *   - v0.0.142n: THE MATCHMAKE VANTAGE PIN. The 142m live test reached
+ *     in-world on every route yet softlocked: netLost rs=1 pid=8152 — the
+ *     origin assigned a player id, streamed the room, then closed 4102
+ *     'no answer' at a watchdog-exact ~9.1s on BOTH the tunnel and the Bunny
+ *     edge. The mod's v0.0.132 finding explains it: the origin binds a
+ *     logged-in session to the vantage that fired /v1/matchmake/, and every
+ *     142h+ path MIXED vantages — a fetch-pool (or Bunny-edge) POST against
+ *     a sockets-pool room tunnel. 0.0.130 worked because both legs shared
+ *     the fetch pool. POST /v1/matchmake/ is now performed THROUGH the same
+ *     connect() tunnel the room socket uses (matchmakeRoute below — one
+ *     vantage, one TLS stack), with the fetch proxy kept as the fallback
+ *     leg so a tunnel failure degrades to the 142m pairing, never to a dead
+ *     registration.
  *   - Mod features (token switcher, HUD, perf gates, self-heal, route-aware
  *     joins) live in the patched bundles + /__jr/mod.js from assets — the
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142m';
+const VERSION = '0.0.142n';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
 /* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
@@ -133,6 +146,12 @@ async function handle(request, env, ctx) {
 
   // the room socket relay (see relayRoom below) — never an asset.
   if (url.pathname.startsWith('/play/')) return relayRoom(url, request, ctx);
+
+  /* v0.0.142n: the matchmake registration rides the SAME tunnel vantage the
+   * room socket rides — see matchmakeRoute below. The mod re-fires every
+   * relay-mode registration at this host; on any tunnel failure the fetch
+   * proxy still answers, degrading to the legacy (142m) pairing. */
+  if (url.pathname === '/v1/matchmake/' && request.method === 'POST') return matchmakeRoute(url, request, ctx);
 
   // diagnostics: what THIS deployment sees from the origin right now, plus
   // what THIS deployment actually SERVES (v0.0.142b deployed-asset report —
@@ -435,9 +454,126 @@ async function relayRoom(url, request, ctx) {
   return new Response(null, respInit);
 }
 
-/* ---- v0.0.142h tunnel plumbing ---- */
+/* ---- v0.0.142n tunnel plumbing ---- */
 const tunnelTimeout = (p, ms, tag) =>
   Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(tag)), ms))]);
+
+/* v0.0.142n: the matchmake registration over the room-socket tunnel. The
+   origin binds a logged-in session to the vantage that fired /v1/matchmake/
+   (the mod's v0.0.132 finding), and every 142h+ join mixed vantages — a
+   fetch-pool (or Bunny-edge) POST against this sockets-pool tunnel — so the
+   origin assigned the player id, streamed the room, and closed 4102 'no
+   answer' ~9.1s in without ever registering the player (the 142m softlock:
+   no player list, chat rejected, client-side respawns). Performing the POST
+   through the same connect() tunnel gives registration and room socket ONE
+   vantage and ONE TLS stack — the property that made 0.0.130 (both legs on
+   the fetch pool) work. The fetch proxy stays as the fallback leg so a
+   tunnel failure degrades to the 142m behavior instead of killing the
+   registration. */
+async function matchmakeRoute(url, request, ctx) {
+  try {
+    const r = await tunnelMatchmake(url, request, ctx);
+    return new Response(r.body, {
+      status: r.status,
+      headers: { 'content-type': 'application/json;charset=utf-8', 'cache-control': 'no-store' },
+    });
+  } catch (e) {
+    relayNote(ctx, 'matchmake-tunnel', 'fail', 0, String((e && e.message) || e).slice(0, 140));
+    /* fetch-pool fallback — the registration still fires from the legacy
+       vantage; the join then degrades to the exact 142m pairing. */
+    return proxy(url, request);
+  }
+}
+
+/* POST the matchmake body to the origin over a raw TLS tunnel — the SAME
+   connect() shape relayRoom's leg 1 uses, so the registration egresses from
+   the same vantage and TLS stack as the room socket. Bounded at 3.5s per
+   stage like every other leg; throws on any failure so matchmakeRoute
+   falls back to the fetch proxy. */
+async function tunnelMatchmake(url, request, ctx) {
+  const t0 = Date.now();
+  const { connect } = await import('cloudflare:sockets');
+  const sock = connect(UPSTREAM_HOST + ':443', { secureTransport: 'on', allowUntrusted: false });
+  try {
+    await tunnelTimeout(sock.opened, 3500, 'tar-relay: matchmake TLS handshake timed out (3.5s)');
+  } catch (e) {
+    try { sock.close(); } catch (e2) {}
+    throw e;
+  }
+  const body = new Uint8Array(await request.arrayBuffer());
+  const lines = [
+    'POST ' + (url.pathname + (url.search || '')) + ' HTTP/1.1',
+    'Host: ' + UPSTREAM_HOST,
+    'Accept: */*',
+    'Connection: close',
+    'User-Agent: ' + (request.headers.get('user-agent') || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
+  ];
+  for (const hn of ['content-type', 'cookie', 'origin', 'referer', 'x-authorization-token']) {
+    const hv = request.headers.get(hn);
+    if (hv) lines.push(hn.replace(/(^|-)([a-z])/g, (m, a, b) => a + b.toUpperCase()) + ': ' + hv);
+  }
+  lines.push('Content-Length: ' + body.length);
+  const head = lines.join('\r\n') + '\r\n\r\n';
+  const writer = sock.writable.getWriter();
+  await writer.write(new TextEncoder().encode(head));
+  if (body.length) await writer.write(body);
+  const reader = sock.readable.getReader();
+  let buf = new Uint8Array(0);
+  let end = headEnd(buf);
+  while (end === -1) {
+    const r = await tunnelTimeout(reader.read(), 3500, 'tar-relay: no matchmake answer from the origin (3.5s)');
+    if (r.done) { try { sock.close(); } catch (e2) {} throw new Error('tar-relay: origin closed before the matchmake answer'); }
+    buf = bytesConcat(buf, r.value);
+    if (buf.length > 65536) { try { sock.close(); } catch (e2) {} throw new Error('tar-relay: runaway matchmake answer'); }
+    end = headEnd(buf);
+  }
+  const headLines = new TextDecoder().decode(buf.slice(0, end)).split('\r\n');
+  const sm = /HTTP\/1\.[01] (\d{3})/.exec(headLines[0] || '');
+  const status = sm ? parseInt(sm[1], 10) : 502;
+  let clen = -1, chunked = false;
+  for (let i = 1; i < headLines.length; i++) {
+    const l = headLines[i].toLowerCase();
+    if (l.indexOf('content-length:') === 0) clen = parseInt(l.slice(15).trim(), 10) || 0;
+    else if (l.indexOf('transfer-encoding:') === 0 && l.indexOf('chunked') !== -1) chunked = true;
+  }
+  let bodyBuf = buf.slice(end + 4);
+  const deadline = Date.now() + 3500;
+  while (chunked ? !chunkedDone(bodyBuf) : (clen >= 0 && bodyBuf.length < clen)) {
+    if (Date.now() > deadline) break;
+    const r = await tunnelTimeout(reader.read(), 3500, 'tar-relay: matchmake body timed out (3.5s)');
+    if (r.done) break;
+    bodyBuf = bytesConcat(bodyBuf, r.value);
+    if (bodyBuf.length > 1048576) break;
+  }
+  if (chunked) bodyBuf = chunkedDecode(bodyBuf);
+  else if (clen >= 0 && bodyBuf.length > clen) bodyBuf = bodyBuf.slice(0, clen);
+  try { sock.close(); } catch (e2) {}
+  relayNote(ctx, 'matchmake-tunnel', 'up', Date.now() - t0, 'HTTP ' + status + ' ' + bodyBuf.length + 'B ' + (url.pathname + (url.search || '')));
+  return { status, body: bodyBuf };
+}
+
+/* minimal chunked-transfer helpers for the tunnel POST answer */
+function chunkedDone(buf) {
+  for (let i = 0; i + 4 < buf.length; i++)
+    if (buf[i] === 48 && buf[i + 1] === 13 && buf[i + 2] === 10 && buf[i + 3] === 13 && buf[i + 4] === 10) return true;
+  return false;
+}
+function chunkedDecode(buf) {
+  const out = new Uint8Array(buf.length);
+  let o = 0, i = 0;
+  while (i < buf.length) {
+    let j = i;
+    while (j + 1 < buf.length && !(buf[j] === 13 && buf[j + 1] === 10)) j++;
+    if (j + 1 >= buf.length) break;
+    const n = parseInt(new TextDecoder().decode(buf.slice(i, j)).split(';')[0], 16);
+    if (!n || isNaN(n)) break;
+    i = j + 2;
+    if (i + n > buf.length) break;
+    out.set(buf.slice(i, i + n), o); o += n;
+    i += n + 2;
+  }
+  return out.slice(0, o);
+}
 
 /* open the raw TLS socket to the origin and perform the upgrade by hand.
    Resolves { sock, writer, reader, pend } where pend is any bytes that
