@@ -58,12 +58,28 @@
  *     vantage, one TLS stack), with the fetch proxy kept as the fallback
  *     leg so a tunnel failure degrades to the 142m pairing, never to a dead
  *     registration.
+ *   - v0.0.142o: THE REGISTRATION NEVER REACHED THE TUNNEL. The 142n status
+ *     showed tunnel-tls sessions closing 4102 'no answer' but NOT ONE
+ *     matchmake-tunnel note. Two causes, both fixed. (1) MOD SIDE: the
+ *     registration was re-fired at the DEPLOY HOST (workers.dev —
+ *     TLS-blocked on the reporter's network, dead in the handshake) with a
+ *     synthetic no-cors twin that ALSO dropped the game's
+ *     X-Authorization-Token header; 142o re-fires the game's OWN request at
+ *     location.host, which fronts this worker, so matchmakeRoute runs on the
+ *     same reachable host the room socket rides. (2) WORKER SIDE:
+ *     tunnelMatchmake consumed the request body itself, so any mid-flow
+ *     tunnel failure left the fetch-pool fallback re-reading a CONSUMED
+ *     body — it threw, the 502 tarProxyError page answered the game, and the
+ *     opaque no-cors POST read that as a commit. The fallback now rides a
+ *     request.clone() (independent body), both registration legs report
+ *     their own outcome, and matchmake notes get a dedicated 8-slot ring
+ *     (out.matchmakeLog) that session retries can never evict.
  *   - Mod features (token switcher, HUD, perf gates, self-heal, route-aware
  *     joins) live in the patched bundles + /__jr/mod.js from assets — the
  *     worker is no longer in any hot path.
  */
 
-const VERSION = '0.0.142n';
+const VERSION = '0.0.142o';
 const UPSTREAM_HOST = 'jazzrealm.duckdns.org';
 
 /* v0.0.142i: CACHE-BACKED DIAG STORE. RELAY_LOG below is per-isolate memory
@@ -89,6 +105,7 @@ async function diagPersist(ctx) {
        * notes are always the newest truth; only an empty ring defers to the
        * cache. */
       if (RELAY_LOG.length) d.relay = RELAY_LOG.slice(-12);
+      if (MATCHMAKE_LOG.length) d.matchmake = MATCHMAKE_LOG.slice(-8);
       if (DIAG_TRACES.length) d.traces = DIAG_TRACES.slice(-6);
       d.at = new Date().toISOString();
       await caches.default.put(DIAG_URL, new Response(JSON.stringify(d), { headers: { 'content-type': 'application/json' } }));
@@ -103,10 +120,22 @@ async function diagPersist(ctx) {
  * leg lived, and WHY it died, with no browser-side evidence needed.
  * v0.0.142i: takes ctx and mirrors the ring into the cache-backed store. */
 const RELAY_LOG = [];
+/* v0.0.142o: the registration evidence lives in its OWN ring. The 142n
+ * status rotated the 12-slot session ring ~3 entries per join retry, so the
+ * matchmake-tunnel notes were evicted within ~40s and "did the registration
+ * ever reach the worker?" became unanswerable from one screenshot. The
+ * matchmake ring (last 8) is mirrored into the cache-backed store like
+ * RELAY_LOG and returned as out.matchmakeLog by /__jr/status. */
+const MATCHMAKE_LOG = [];
 function relayNote(ctx, via, outcome, ms, note) {
   try {
-    RELAY_LOG.push({ at: new Date().toISOString(), via, outcome, ms, note: String(note || '').slice(0, 160) });
+    const entry = { at: new Date().toISOString(), via, outcome, ms, note: String(note || '').slice(0, 160) };
+    RELAY_LOG.push(entry);
     if (RELAY_LOG.length > 12) RELAY_LOG.shift();
+    if (String(via || '').indexOf('matchmake') === 0) {
+      MATCHMAKE_LOG.push(entry);
+      if (MATCHMAKE_LOG.length > 8) MATCHMAKE_LOG.shift();
+    }
   } catch (e) {}
   diagPersist(ctx);
 }
@@ -471,6 +500,16 @@ const tunnelTimeout = (p, ms, tag) =>
    tunnel failure degrades to the 142m behavior instead of killing the
    registration. */
 async function matchmakeRoute(url, request, ctx) {
+  /* v0.0.142o: THE FALLBACK NEEDS ITS OWN BODY. 142n let tunnelMatchmake
+     consume request.arrayBuffer() itself — on ANY mid-flow tunnel failure
+     (origin silent, early close) the fetch-pool fallback then re-read a
+     CONSUMED body, threw, and the 502 tarProxyError page answered the game
+     as the registration; the mod's opaque no-cors POST read that as a
+     commit and dialed into a session the origin had no registration for —
+     the exact 4102 'no answer' softlock with zero matchmake notes in the
+     ring. The fallback now rides request.clone() (an independent body),
+     and BOTH registration legs report their own outcome to the ring. */
+  const reqFallback = request.clone();
   try {
     const r = await tunnelMatchmake(url, request, ctx);
     return new Response(r.body, {
@@ -481,7 +520,19 @@ async function matchmakeRoute(url, request, ctx) {
     relayNote(ctx, 'matchmake-tunnel', 'fail', 0, String((e && e.message) || e).slice(0, 140));
     /* fetch-pool fallback — the registration still fires from the legacy
        vantage; the join then degrades to the exact 142m pairing. */
-    return proxy(url, request);
+    try {
+      const resp = await proxy(url, reqFallback);
+      relayNote(ctx, 'matchmake-fetch', 'up', 0, 'HTTP ' + resp.status + ' (fetch-pool fallback committed)');
+      return resp;
+    } catch (e2) {
+      relayNote(ctx, 'matchmake-fetch', 'fail', 0, String((e2 && e2.message) || e2).slice(0, 140));
+      return new Response(JSON.stringify({
+        tarProxyError: String((e2 && e2.stack) || e2).slice(0, 600),
+        path: url.pathname,
+        method: request.method,
+        at: new Date().toISOString(),
+      }, null, 2), { status: 502, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
+    }
   }
 }
 
@@ -848,16 +899,19 @@ async function statusJson(env) {
   // store (cross-isolate truth), falling back to this isolate's rings. A
   // status visit now sees the notes its own isolate never served.
   let relayOut = RELAY_LOG.slice();
+  let matchmakeOut = MATCHMAKE_LOG.slice();
   let traceOut = DIAG_TRACES.slice();
   try {
     const c = await caches.default.match(DIAG_URL);
     if (c) {
       const d = await c.json();
       if (Array.isArray(d.relay) && d.relay.length >= relayOut.length) relayOut = d.relay.slice(-12);
+      if (Array.isArray(d.matchmake) && d.matchmake.length >= matchmakeOut.length) matchmakeOut = d.matchmake.slice(-8);
       if (Array.isArray(d.traces) && d.traces.length) traceOut = d.traces.slice(-6);
     }
   } catch (e) {}
   out.relayLog = relayOut;
+  out.matchmakeLog = matchmakeOut;
   out.clientTrace = traceOut;
   return new Response(JSON.stringify(out, null, 2), {
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
